@@ -24,9 +24,25 @@ you can fine-tune anything else in your favorite editor.
 
 ## Using it
 
-Double-click `goblinscript.exe` and a picker opens in the terminal: browse with
-the arrow keys, select with Space, press **S** to set the goblins to work.
-Or from a command line:
+Start `goblinscript` and its window opens. Tick the videos you want scripts
+for, or drop them on the window, and press **Draft**. The queue shows how far
+each one is, and **Edit** plays a finished draft with its script under it.
+Close the window whenever you like: the queue is where you left it next time.
+
+Any key or click skips the splash, and **Settings** turns it off.
+Turn off **3D animation** in **Settings** for a still goblin under Videos
+and Queue. This also skips the splash and stops rides along a script.
+Video playback and editing still work as usual.
+
+### Command line
+
+Pass files, a folder or a URL to draft from a shell. The CLI reports progress
+on one line and prints a summary for each stage. Redirect output to keep a
+plain log. Ctrl+C stops a draft and keeps completed work for the next run.
+
+Use `--review` to open the GUI editor after drafting. For an unattended batch
+of flat videos, `--no-vr --no-crop-edit` skips the interactive checks.
+Run `goblinscript --help` for all options.
 
 ```
 goblinscript video.mp4                  the script appears next to the video
@@ -38,29 +54,63 @@ goblinscript video.mp4 --models v0.5.1,v0.3.0
                                         video.funscript and video.v0.3.0.funscript
 ```
 
+### Models and editing
+
+Open **Model** in Videos or Edit. The check marks the current model. Click
+a name to change it, or click a star to choose the default for the next
+launch. A star leaves the current selection and queued drafts alone. Click
+the filled star again to return to the bundle default on startup.
+
+The queue shows the speed of the current stage in multiples of real time.
+At 4×, one second of work covers four seconds of video. A finished draft
+shows the overall speed across stages, excluding time spent waiting for
+your input.
+
 A release carries several models, each named for the release that first
 shipped it, and every one of them watches the video the same way -- so a
 second model costs seconds, not a second encode. `--model` picks one, and
-`--models` writes them side by side without a review. The review page reads
-the video with every model while drafting, so it switches the model of a
-script at once. Under the video, **script** names the model writing the
-script and **vs** lays another line under it: another model's, written with
-the same knobs, or the **pinned** script, held as it was with its model and
-knobs. **⇄** (or **x**) swaps the script and the line under it, so a choice is
-made by flipping between them while the video plays. Every script records the
-model and the settings that wrote it.
+`--models` writes them side by side. The editor holds the video as every model
+reads it, so another model rewrites the script at once. Under **Compare** you
+lay a second line under the script: another model's, the script that was there
+before, any funscript you open, or a copy you kept with **Keep a copy**.
+**Switch to it** (or **X**) swaps the two while the video plays, and the
+playhead stays where it is. If the other model is better at one place only,
+**Use here** (or **U**) takes that passage from it and leaves the rest of the
+script alone: drag the two ends, look at it, then **Apply**. Every script records the model and the settings
+that wrote it.
 
-Before the goblins start, a page opens in your browser with the part of the
-picture they are about to watch drawn on each shot. Drag that rect onto the
-action if they picked the wrong part, or click through if they got it right;
-what you draw is kept for that video. Turn the page off with `--no-crop-edit`,
-or with **K** in the picker, and a batch runs with nobody at the keyboard.
+**H**, or the eye at the top of the window, hides the pictures of your videos on
+every screen until you press it again. Everything goes on working behind it.
 
-`goblinscript --help` lists every option. A VR video opens a page in your
-browser to aim it once; flat video needs no flags at all. English and Chinese
-ship with it, and any `languages/*.json` you translate shows up on the **G**
-key. Existing scripts are never overwritten without `--force`, and the video
-file itself is never touched.
+Before the goblins draft, the queue asks you to check the part of the picture
+they are about to watch. Drag the frame onto the action if they picked the
+wrong part; what you draw is kept for that video. In a batch they find the crop
+of every video first, so you answer all of it in one go and can leave. A video
+that was drafted before starts from the crop it had. If you do not come, they go
+ahead with their own crops after five minutes, and **Change the crop** in the
+queue corrects one later. Clear **Let me check each crop** (or pass
+`--no-crop-edit`) and they do not ask at all.
+
+A VR video asks you to point the view at the action once; flat video asks for
+nothing. English and Chinese ship with the app, and any `languages/*.json` you
+translate shows up under **Settings**. Existing scripts are never overwritten
+unless you ask for it, and then one you made or changed by hand is kept beside
+the new one as `.funscript.bak`; take the `.bak` off its name to have it back.
+The video file itself is never touched.
+
+A draft needs working files, about 4 GB for an hour of video. They stay while
+the video is in the queue, so that its script opens at once, and are deleted
+with its place there. **Settings**, **Working files** shows what they take, for
+each video, and deletes what you do not want to keep; there you can also have
+some of them kept after a video has left the queue. **Free up space** in the
+queue deletes those of one video and keeps its script.
+
+In **Videos**, right-click a video or a folder to open it in Explorer or copy
+its path, and a video also to play it in your own player. You can pick videos
+in several folders: **Picked** lists them all.
+
+Everything works with the mouse, and **F1** lists the keys. `goblinscript
+--help` lists every option of the command line, which needs no display.
 
 ### Serving an editor
 
@@ -76,39 +126,36 @@ drafts under.
 shape exists, without an alias or a version bump; the client that ships beside
 a build is the one that fits it. Every request carries the token in an
 `x-goblin-token` header. `API.md` is the reference: every route, every
-field, the pages, and a client in twenty lines.
+field, the windows, and a client in twenty lines.
 
 | Route | What it does |
 |---|---|
 | `GET /health` | the build, the model, the session count |
 | `GET /manifest` | the deploy constants, the default params, the preset ladders |
-| `POST /sessions` `{video, vr?, crop_edit?, browser?}` | open (or join) the session for a video and draft it |
-| `GET /sessions/ID` | the stage in flight, a page waiting, the stages done, or the clip's clock once ready |
+| `POST /sessions` `{video, vr?, crop_edit?}` | open (or join) the session for a video and draft it |
+| `GET /sessions/ID` | the stage in flight, a person waited on, the stages done, or the clip's clock once ready |
 | `GET /sessions/ID/tracks?from_ms&to_ms` | the per-row tracks on the video clock |
 | `POST /sessions/ID/style` `{params..., pins?, from_ms?, to_ms?}` | the styled actions, milliseconds |
-| `POST /sessions/ID/workbench` `{browser?}` | the review page for this session, as `{url}` |
+| `POST /sessions/ID/workbench` | open the editor on this session |
 | `DELETE /sessions/ID` | forget the session (its cache stays) |
 | `POST /quit` | exit |
 
-The decisions a person makes keep the browser pages the console opens for
-them. Before the encode, the VR aiming page and the crop page: a session
-that reaches one reads `working` with the page's `key` and `url` under
-`page`, and the draft continues when Done is pressed there. `vr` is absent
-to detect, `true` to open the aiming page whatever the detector thinks (and
-to aim again a video that has an aim), `false` to draft the raw frames, or
-a sidecar object to apply as it is. `crop_edit` is absent to open the crop
-page when the crop was just probed, `true` to open it always, `false` never.
-`browser: false` leaves opening a page to the client; the server opens it
-otherwise.
+The decisions a person makes keep the windows the app opens for them. Before
+the encode, the VR view and the crop: a session that reaches one reads
+`working` with the stage's key under `waiting`, its window opens, and the draft
+continues when the person is done there. `vr` is absent to detect, `true` to
+ask for the view whatever the detector thinks (and to aim again a video that
+has an aim), `false` to draft the raw frames, or a sidecar object to apply as
+it is. `crop_edit` is absent to ask when the crop was just probed, `true` to
+ask always, `false` never.
 
-After the draft, the **workbench**: the review page, with the video, the
-simulator and every styling knob, on its own port for as long as it is
-open. Open it as often as you like. The knobs settled there are the
-session's style from then on -- every style call starts from them, the
-status carries them under `params` and `flags`, and `style_rev` counts the
-changes so a client knows to ask again.
+After the draft, the **workbench**: the editor in a window of its own, with the
+video, the simulator and every styling knob. Open it as often as you like. The
+knobs settled there are the session's style from then on -- every style call
+starts from them, the status carries them under `params` and `flags`, and
+`style_rev` counts the changes so a client knows to ask again.
 
-A style call takes the same fields the review page posts, every one optional
+A style call takes every styling knob as a field, every one optional
 and falling back to the session's style, plus `pins`: `[[ms, pos], ...]`
 vertices the author placed. A pin replaces the model's vertices within 60 ms
 of it and bends the level around it toward the author's; the model's other
@@ -143,16 +190,17 @@ on. Nothing here is for anyone under 18.
 ## Building it
 
 ```
-cargo build --release     # builds; no goblins in it yet
-cargo test                # green on a bare checkout; see the runtime note below
+cargo build --locked --release    # use a separate bundle
+cargo test --locked --workspace   # includes the release packager
 ```
 
 The model is not in this repository, but a **released** `goblinscript.exe`
 hands its own over. Ask it for one, and point your build at what it writes:
 
 ```
-goblinscript --dump-bundle bundle          # from a release exe, into ./bundle
-cargo run --release -- --bundle bundle VIDEO
+goblinscript --dump-bundle bundle             # from a release exe, into ./bundle
+cargo run --release -- --bundle bundle        # open the GUI
+cargo run --release -- --bundle bundle VIDEO  # draft from a shell
 ```
 
 Those are the same bytes the release drafts with, so your build now drafts
@@ -169,8 +217,9 @@ A Windows build fetches its ONNX Runtime through cargo and needs nothing set.
 A Linux build links Microsoft's `onnxruntime-linux-x64-gpu_cuda12` package,
 the one that reaches every NVIDIA card: unpack it, point `ORT_LIB_LOCATION` at
 its `lib` folder and set `ORT_PREFER_DYNAMIC_LINK=1`. It also wants
-`libasound2-dev` and `pkg-config` from the distribution. The crate tree is
-cargo's to fetch on both.
+`libasound2-dev`, `libfontconfig-dev`, `libxkbcommon-dev`,
+`libxkbcommon-x11-dev` and `pkg-config` from the distribution. The crate tree
+is cargo's to fetch on both.
 
 A CUDA zip carries NVIDIA's CUDA 12 and cuDNN 9 libraries beside the binary,
 which the pack reads from `cuda-libs/` (or `CUDA_LIBS_DIR`) and never
@@ -188,8 +237,23 @@ checkout lacks sit on the permanent `bundle` release of this repository:
 `music.zip`. `bundle.sha256` pins the bundle a version embeds, and the
 workflow refuses any other.
 
-`DEVELOPMENT.md` is the map: what each stage does, why it is shaped that way,
-and what is measured to keep it honest.
+### Optional integration checks
+
+The default test suite works without a model bundle. Run these additional
+checks one at a time with the tools and data listed below.
+
+```
+# FFmpeg and FFprobe on PATH, using generated inputs
+cargo test --locked --bin goblinscript -- --ignored --test-threads=1 ffmpeg::tests::
+# Local bundle with two different model trunks, using synthetic latents
+cargo test --locked --bin goblinscript -- --ignored retrack_tests::
+# yt-dlp on PATH, using a local loopback server
+cargo test --locked --bin goblinscript -- --ignored dl::tests::
+```
+
+The remaining opt-in checks measure performance, exercise audio playback
+or compare stored tracks. See [DEVELOPMENT.md](DEVELOPMENT.md) for the
+pipeline and measurement details.
 
 ## License
 

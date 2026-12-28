@@ -1,11 +1,9 @@
 //! What went wrong, kept: one plain-text file beside the exe, and the same
-//! words the picker shows back.
+//! words the queue shows.
 //!
-//! A failure has to survive the screen it was printed on. The picker reopens
-//! into the alternate screen the moment a batch ends, which takes the console
-//! away with it -- so a red line is the right thing to print and the wrong
-//! thing to rely on. Every failure is therefore recorded here first, and the
-//! picker draws its report from the very same `Failure` values it appends.
+//! A failure has to survive the screen it was shown on: a console scrolls away
+//! and a window closes. Every failure is therefore recorded here first, and the
+//! queue draws its report from the very same `Failure` value it appends.
 //!
 //! **The log is English, always.** The interface speaks whatever the user
 //! chose; the log is what gets pasted into a bug report, so it is written in
@@ -60,7 +58,7 @@ pub fn stage(name: Option<&str>) {
 /// error's whole chain of causes.
 ///
 /// Held by value rather than formatted on the spot because two surfaces read
-/// it -- the log file and the picker's report -- and they must not be able to
+/// it -- the log file and the queue -- and they must not be able to
 /// say different things about the same failure.
 #[derive(Clone, Debug)]
 pub struct Failure {

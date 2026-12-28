@@ -88,23 +88,53 @@ fn frame_median(frame: &[u8], res: usize) -> Option<f64> {
     Some(vals[vals.len() / 2] as f64 / 255.0)
 }
 
-/// Sample the clip -> its exposure verdict. Reads the same file every other
-/// stage decodes, one frame per sample point.
-pub fn probe(video: &Path, res: usize, fps: f64, n_frames: usize) -> Result<Exposure> {
+/// Read the same nine frames while the caller prepares the next stage.
+/// Once ready, the caller can help with outstanding seeks on a normalize.
+/// Keep full-resolution inputs and small CPUs to a single reader.
+pub fn probe(
+    video: &Path,
+    res: usize,
+    fps: f64,
+    n_frames: usize,
+    parallel_reads: bool,
+    prepare: impl FnOnce(),
+) -> Result<Exposure> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    crate::cancel::check()?;
     let last = n_frames.saturating_sub(1);
-    let mut meds: Vec<f64> = Vec::with_capacity(SAMPLES);
-    for i in 0..SAMPLES {
-        crate::cancel::check()?;
-        // 2%..98% of the clip, matching the python reference measurement
-        let frame = ((0.02 + 0.96 * i as f64 / (SAMPLES - 1) as f64) * last as f64) as usize;
-        let mut dec = Decoder::open_at(video, res, res, fps, None, frame, None)?;
-        let mut f = Vec::new();
-        if dec.next_frame(&mut f)? {
-            if let Some(m) = frame_median(&f, res) {
-                meds.push(m);
+    let next = AtomicUsize::new(0);
+    let read = || -> Result<Vec<f64>> {
+        let mut meds = Vec::with_capacity(SAMPLES);
+        let mut frame = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= SAMPLES {
+                return Ok(meds);
+            }
+            crate::cancel::check()?;
+            // 2%..98% of the clip, matching the python reference measurement
+            let at = ((0.02 + 0.96 * i as f64 / (SAMPLES - 1) as f64) * last as f64) as usize;
+            let mut dec = Decoder::open_at(video, res, res, fps, None, at, None)?;
+            if dec.next_frame(&mut frame)? {
+                if let Some(m) = frame_median(&frame, res) {
+                    meds.push(m);
+                }
             }
         }
-    }
+    };
+    // Sample order is immaterial to the median. Wait for both results
+    // before publishing anything, including a failure or cancellation.
+    let mut meds = std::thread::scope(|scope| -> Result<_> {
+        let worker = scope.spawn(read);
+        prepare();
+        let mut meds = Vec::new();
+        if parallel_reads && !worker.is_finished() {
+            meds = read()?;
+        }
+        meds.extend(worker.join().map_err(|_| anyhow::anyhow!("exposure reader panicked"))??);
+        Ok(meds)
+    })?;
+    crate::cancel::check()?;
     if meds.is_empty() {
         return Ok(Exposure { gamma: 1.0, median: 0.5 }); // no picture, no opinion
     }

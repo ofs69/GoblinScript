@@ -25,11 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The audio crate links ALSA on Linux; the runner image carries the
-      # headers only when asked.
+      # The audio crate links ALSA on Linux, and the window links fontconfig
+      # and xkbcommon (for Wayland and for X11); the runner image carries the
+      # headers only when asked. Wayland, Vulkan and X11 are loaded at run time.
       - name: Linux build packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
 
       - name: Cache cargo
         uses: actions/cache@v4

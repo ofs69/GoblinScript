@@ -1,26 +1,22 @@
 //! The API server: GoblinScript as a sidecar for another program.
 //!
 //! An editor that wants the goblins' draft under its own timeline does not
-//! want a console, a review page or a funscript on disk. It wants the stages
+//! want a console, a window or a funscript on disk. It wants the stages
 //! run once per video, the tracks kept in memory, and a styled list back in
-//! milliseconds every time the author moves a knob or places a point. That is
-//! the review server's shape with the drafting stages placed under it and the
-//! page taken away -- and it is the same `draft`, the same `retrack` and the
-//! same `style_draft` the console runs, so a session drafts exactly what the
-//! command line would.
+//! milliseconds every time the author moves a knob or places a point. It is
+//! the same `draft`, the same `retrack` and the same `style_draft` the console
+//! runs, so a session drafts exactly what the command line would.
 //!
-//! The decisions a person makes keep the browser pages the console opens
-//! for them. Before the expensive stage: where a VR viewport points
-//! (`vr.rs`) and which rect each shot is cropped to (`cropedit.rs`) -- a
-//! session that reaches one reads `working` with the page's URL under
-//! `page`, and the draft continues when Done is pressed there. After it: the
-//! workbench (`review.rs`), the review page with the video, the simulator
-//! and every styling knob, which a client opens whenever it likes and as
-//! often as it likes. The knobs a person settles on there ARE the session's
-//! style: every style call the client makes after that starts from them,
-//! and `style_rev` in the status counts the changes so the client knows to
-//! ask again. A page opens in the browser from here unless the client said
-//! it would do that itself.
+//! The decisions a person makes keep the windows the console opens for them.
+//! Before the expensive stage: where a VR viewport points (`gui/aim.rs`) and
+//! which rect each shot is cropped to (`gui/crop.rs`) -- a session that reaches
+//! one reads `working` with the question under `waiting`, and the draft
+//! continues when the person is done there. After it: the bench
+//! (`gui/bench.rs`), with the video, the simulator and every styling knob,
+//! which a client opens whenever it likes and as often as it likes. The knobs a
+//! person settles on there ARE the session's style: every style call the client
+//! makes after that starts from them, and `style_rev` in the status counts the
+//! changes so the client knows to ask again.
 //!
 //! One process, loopback only, one token. A session is one video, keyed by
 //! its cache fingerprint, so a second client asking for the same file joins
@@ -33,11 +29,11 @@
 //! Routes (every one wants the `x-goblin-token` header):
 //!   GET    /health                        the build, the model, the session count
 //!   GET    /manifest                      the deploy constants, defaults and presets
-//!   POST   /sessions                      {video, vr?, crop_edit?, browser?, model?} -> the session, drafting
-//!   GET    /sessions/ID                   its status: stage in flight, a page waiting, stages done, or ready
+//!   POST   /sessions                      {video, vr?, crop_edit?, model?} -> the session, drafting
+//!   GET    /sessions/ID                   its status: stage in flight, a person waited on, stages done, or ready
 //!   GET    /sessions/ID/tracks?from_ms&to_ms   the per-row tracks on the video clock
 //!   POST   /sessions/ID/style             {params..., pins?, from_ms?, to_ms?} -> actions
-//!   POST   /sessions/ID/workbench         {browser?} -> {url}: the review page for this session
+//!   POST   /sessions/ID/workbench         open the bench on this session
 //!   DELETE /sessions/ID                   forget it (the cache stays)
 //!   POST   /quit
 use std::collections::HashMap;
@@ -45,18 +41,16 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use indicatif::ProgressBar;
 use tiny_http::Method;
 
 use crate::bundle::Manifest;
-use crate::review::{self, json_response, params_from_json, params_json, presets_json};
+use crate::wire::{json_response, params_from_json, params_json, presets_json, Presets};
 use crate::{
-    cache, cancel, draft, retrack, review_clip, review_style, seed_for, style, style_draft, vr,
-    vr_need, Bundle,
-    Cli, DraftOut, Outcome, StageSink, VrMap,
+    cache, cancel, draft, gui, retrack, seed_for, style, style_draft, vr, vr_need, Bundle, Cli,
+    DraftOut, Held, Outcome, StageSink, VrMap,
 };
 
 /// Where a session is in its life. `Working` covers the first draft and every
@@ -84,8 +78,8 @@ struct Status {
     state: State,
     /// The stage in flight and its bar, when one is measurable.
     stage: Option<(String, Option<ProgressBar>)>,
-    /// A browser page the stage in flight waits on: its stage key and URL.
-    page: Option<(String, String)>,
+    /// The stage in flight waits on a person at a window of ours: its key.
+    waiting: Option<String>,
     /// The stages that cleared, with their summary lines, since the last
     /// job began.
     done: Vec<(String, String)>,
@@ -94,15 +88,15 @@ struct Status {
 
 /// What the client said about VR when it opened the session.
 enum VrAsk {
-    /// Detect it; aim in the page when the video looks like VR and nobody
-    /// has answered for it yet.
+    /// Detect it; aim it when the video looks like VR and nobody has answered
+    /// for it yet.
     Auto,
     /// Draft the raw frames whatever the detector thinks.
     Flat,
-    /// Open the page whatever the detector thinks -- the hand mark, and the
+    /// Aim it whatever the detector thinks -- the hand mark, and the
     /// way to aim again a video that has an aim.
     Aim,
-    /// Apply this sidecar as it is, no page.
+    /// Apply this sidecar as it is, no window.
     Fixed(vr::Config),
 }
 
@@ -112,25 +106,23 @@ struct Session {
     id: String,
     video: PathBuf,
     ask: VrAsk,
-    /// The crop page: `Some(true)` opens it always, `Some(false)` never,
+    /// The crop check: `Some(true)` opens it always, `Some(false)` never,
     /// `None` when the probe ran fresh, as at a console.
     crop_edit: Option<bool>,
-    /// Open a page in the browser from here; off when the client opens it.
-    browser: bool,
     /// The model this session drafts with: a pack of the bundle, or the
     /// server's own (its `--model`, else the default) when absent.
     model: Option<String>,
     /// The aim the draft ran under, once decided. Absent: flat.
     vr: Mutex<Option<vr::Config>>,
-    /// The session's style: the server's command line until the workbench
-    /// moves it. Every style call starts from here.
+    /// The session's style: the server's command line until the bench moves
+    /// it. Every style call starts from here.
     params: Mutex<style::Params>,
-    /// Bumped on every change the workbench applies.
+    /// Bumped on every change the bench applies.
     style_rev: AtomicU64,
-    /// The workbench's URL while its page is up.
-    workbench: Mutex<Option<String>>,
+    /// The bench is open on this session.
+    workbench: AtomicBool,
     status: Mutex<Status>,
-    draft: Mutex<Option<DraftOut>>,
+    draft: Held,
     /// Set by a delete while a job is queued or running: the worker skips a
     /// queued job and unwinds a running one.
     cancelled: AtomicBool,
@@ -141,24 +133,24 @@ impl StageSink for Session {
         let mut s = self.status.lock().unwrap();
         s.state = State::Working;
         s.stage = Some((key.to_string(), None));
-        s.page = None;
+        s.waiting = None;
     }
     fn stage(&self, key: &str, pb: &ProgressBar) {
         let mut s = self.status.lock().unwrap();
         s.state = State::Working;
         s.stage = Some((key.to_string(), Some(pb.clone())));
-        s.page = None;
+        s.waiting = None;
     }
-    fn page(&self, key: &str, url: &str) {
+    fn waiting(&self, key: &str) {
         let mut s = self.status.lock().unwrap();
         s.state = State::Working;
         s.stage = Some((key.to_string(), None));
-        s.page = Some((key.to_string(), url.to_string()));
+        s.waiting = Some(key.to_string());
     }
     fn done(&self, key: &str, info: &str) {
         let mut s = self.status.lock().unwrap();
         s.stage = None;
-        s.page = None;
+        s.waiting = None;
         s.done.push((key.to_string(), console::strip_ansi_codes(info).to_string()));
     }
 }
@@ -213,7 +205,7 @@ pub fn serve(mut cli: Cli, b: Bundle, cache_root: PathBuf, params: style::Params
     // Every session drafts under this command line, minus the parts that
     // belong to a person at a console: the review, and the skip rule for a
     // script that already exists (the client owns its document; the file
-    // this writes is the cache's own copy). The pages are each session's
+    // this writes is the cache's own copy). The questions are each session's
     // own call, set per job below.
     cli.force = true;
     cli.review = false;
@@ -341,7 +333,7 @@ fn route(
             None => Reply::Error(404, format!("no session {id}")),
         },
         (Method::Post, ["sessions", id, "workbench"]) => match find(id) {
-            Some(s) => workbench_route(&s, body, tx, b),
+            Some(s) => workbench_route(&s, b),
             None => Reply::Error(404, format!("no session {id}")),
         },
         (Method::Delete, ["sessions", id]) => {
@@ -382,7 +374,7 @@ fn manifest_json(man: &Manifest, trunk: &str, defaults: &style::Params) -> Reply
         "pin_tol_ms": style::PIN_TOL_MS,
         "pin_horizon_ms": style::PIN_HORIZON_MS,
         "defaults": params_json(defaults),
-        "presets": presets_json(crate::review::Presets {
+        "presets": presets_json(Presets {
             dwell_ramp: man.plat_soft[0],
             still_eps: man.still_eps,
         }),
@@ -401,12 +393,10 @@ fn for_session(b: &Bundle, s: &Session) -> Result<Bundle> {
 /// `POST /sessions`: attach to the session for this video, or open one and
 /// queue its draft.
 ///
-/// `vr` is absent to detect, `true` to aim in the page whatever the
-/// detector thinks (and to aim again a video that has an aim), `false` to
-/// draft the raw frames, or a sidecar object to apply as it is. `crop_edit`
-/// is absent to open the crop page when the probe ran fresh, `true` to open
-/// it always, `false` never. `browser` (default true) opens a page in the
-/// browser from here; a client that opens the URL itself passes false.
+/// `vr` is absent to detect, `true` to aim whatever the detector thinks (and
+/// to aim again a video that has an aim), `false` to draft the raw frames, or
+/// a sidecar object to apply as it is. `crop_edit` is absent to open the crop
+/// check when the probe ran fresh, `true` to open it always, `false` never.
 fn open_session(
     body: &str,
     sessions: &Sessions,
@@ -421,13 +411,8 @@ fn open_session(
         vr: serde_json::Value,
         #[serde(default)]
         crop_edit: Option<bool>,
-        #[serde(default = "yes")]
-        browser: bool,
         #[serde(default)]
         model: Option<String>,
-    }
-    fn yes() -> bool {
-        true
     }
     let m: Msg = serde_json::from_str(body).context("bad session payload")?;
     if !m.video.is_file() {
@@ -452,20 +437,19 @@ fn open_session(
         video: m.video,
         ask,
         crop_edit: m.crop_edit,
-        browser: m.browser,
         model: m.model,
         vr: Mutex::new(None),
         params: Mutex::new(*defaults),
         style_rev: AtomicU64::new(0),
-        workbench: Mutex::new(None),
+        workbench: AtomicBool::new(false),
         status: Mutex::new(Status {
             state: State::Queued,
             stage: None,
-            page: None,
+            waiting: None,
             done: Vec::new(),
             error: None,
         }),
-        draft: Mutex::new(None),
+        draft: Held::default(),
         cancelled: AtomicBool::new(false),
     });
     map.insert(id, s.clone());
@@ -485,10 +469,6 @@ fn session_json(s: &Session, man: &Manifest) -> serde_json::Value {
             "len": pb.as_ref().and_then(|p| p.length()),
         })
     });
-    let page = st
-        .page
-        .as_ref()
-        .map(|(key, url)| serde_json::json!({ "key": key, "url": url }));
     let done: Vec<serde_json::Value> = st
         .done
         .iter()
@@ -523,14 +503,14 @@ fn session_json(s: &Session, man: &Manifest) -> serde_json::Value {
         "vr": *s.vr.lock().unwrap(),
         "state": st.state.label(),
         "stage": stage,
-        "page": page,
+        "waiting": st.waiting,
         "done": done,
         "error": st.error,
         "ready": ready,
         "params": params_json(&params),
         "flags": style::flags_line(&params),
         "style_rev": s.style_rev.load(Ordering::Relaxed),
-        "workbench": *s.workbench.lock().unwrap(),
+        "workbench": s.workbench.load(Ordering::Relaxed),
     })
 }
 
@@ -602,7 +582,7 @@ fn holds(d: &DraftOut, trunk: &str, seed: u64) -> bool {
 /// `POST /sessions/ID/style`: the styled list for these params and pins, on
 /// the session's model or the one `model` names, which becomes the
 /// session's. A field the call leaves out keeps the session's own value --
-/// the workbench's, once it has been used. A seed or a model whose tracks
+/// the bench's, once it has been used. A seed or a model whose tracks
 /// the draft does not hold is head-stage work: the head pass is queued and
 /// the answer says so, and the client asks again once the session is ready.
 fn style_route(s: &Arc<Session>, body: &str, tx: &mpsc::Sender<Job>, b: &Bundle) -> Reply {
@@ -654,7 +634,8 @@ fn style_route(s: &Arc<Session>, body: &str, tx: &mpsc::Sender<Job>, b: &Bundle)
         .iter()
         .map(|p| style::Action { at: p[0].round() as i64, pos: (p[1].round() as i64).clamp(0, 100) })
         .collect();
-    let styled = style_draft(d, &bb.manifest, &params, &pins);
+    let edits = style::Edits { pins, ..Default::default() };
+    let styled = style_draft(d, &bb.manifest, &params, &edits);
     let from = m.from_ms.unwrap_or(f64::NEG_INFINITY);
     let to = m.to_ms.unwrap_or(f64::INFINITY);
     let inside = |a: &style::Action| (a.at as f64) >= from && (a.at as f64) <= to;
@@ -672,115 +653,44 @@ fn style_route(s: &Arc<Session>, body: &str, tx: &mpsc::Sender<Job>, b: &Bundle)
     }))
 }
 
-/// `POST /sessions/ID/workbench`: the review page for this session, on its
-/// own port, for as long as it is open. The page's knobs and its model
-/// choice land in the session through `apply_style`, and the funscript the
-/// page plays is the cache's own copy, rewritten on every change. A second
-/// call while the page is up answers the same URL.
-fn workbench_route(s: &Arc<Session>, body: &str, tx: &mpsc::Sender<Job>, b: &Bundle) -> Reply {
-    #[derive(serde::Deserialize)]
-    struct Msg {
-        #[serde(default = "yes")]
-        browser: bool,
+/// `POST /sessions/ID/workbench`: the bench on this session, in a window of
+/// its own for as long as the person wants it. Its knobs and its model choice
+/// land in the session, and the funscript it plays is the cache's own copy,
+/// rewritten on every change. A second call while it is open brings nothing
+/// new up.
+fn workbench_route(s: &Arc<Session>, b: &Bundle) -> Reply {
+    if !gui::can_open() {
+        return Reply::Error(503, "there is no display to open the workbench on".to_string());
     }
-    fn yes() -> bool {
-        true
-    }
-    let body = if body.trim().is_empty() { "{}" } else { body };
-    let m: Msg = match serde_json::from_str(body) {
-        Ok(m) => m,
-        Err(e) => return Reply::Error(400, format!("bad workbench payload: {e}")),
-    };
-    if let Some(url) = s.workbench.lock().unwrap().clone() {
-        if m.browser {
-            review::open_browser(&url);
-        }
-        return Reply::Json(serde_json::json!({ "url": url, "opened": false }));
-    }
-    let clip = match s.draft.try_lock() {
-        Ok(g) => match g.as_ref() {
-            Some(d) => match review_clip(d, b) {
-                Ok(c) => c,
-                Err(e) => return Reply::Error(500, format!("{e:#}")),
-            },
-            None => return Reply::Error(409, "not drafted yet".to_string()),
-        },
+    match s.draft.try_lock() {
+        Ok(d) if d.is_some() => {}
+        Ok(_) => return Reply::Error(409, "not drafted yet".to_string()),
         Err(_) => return Reply::Error(409, "working".to_string()),
-    };
-    let b2 = match b.select(&b.manifest.pack) {
+    }
+    if s.workbench.swap(true, Ordering::Relaxed) {
+        return Reply::Json(serde_json::json!({ "opened": false }));
+    }
+    let bundle = match b.select(&b.manifest.pack) {
         Ok(b2) => b2,
         Err(e) => return Reply::Error(500, format!("{e:#}")),
     };
-    let (utx, urx) = mpsc::channel::<String>();
-    let s2 = s.clone();
-    let tx2 = tx.clone();
+    let s = s.clone();
     std::thread::spawn(move || {
-        let page = |url: &str| {
-            *s2.workbench.lock().unwrap() = Some(url.to_string());
-            let _ = utx.send(url.to_string());
+        let params = *s.params.lock().unwrap();
+        let moved = {
+            let s = s.clone();
+            move |p: &style::Params| {
+                *s.params.lock().unwrap() = *p;
+                s.style_rev.fetch_add(1, Ordering::Relaxed);
+            }
         };
-        let mut params = [*s2.params.lock().unwrap()];
-        let man = &b2.manifest;
-        let presets = review::Presets { dwell_ramp: man.plat_soft[0], still_eps: man.still_eps };
-        let compare = clip.compare.clone();
-        let mut choices = [review::Choice { model: clip.model.clone(), compare: None }];
-        let r = review::review(
-            &[clip],
-            &mut params,
-            &mut choices,
-            presets,
-            m.browser,
-            &page,
-            |_, p, choice| apply_style(&s2, &tx2, &b2, p, choice, &compare),
-        );
-        *s2.workbench.lock().unwrap() = None;
+        let r = gui::bench(&s.draft, &bundle, &params, Arc::new(moved));
+        s.workbench.store(false, Ordering::Relaxed);
         if let Err(e) = r {
             eprintln!("workbench: {e:#}");
         }
     });
-    match urx.recv_timeout(Duration::from_secs(30)) {
-        Ok(url) => Reply::Json(serde_json::json!({ "url": url, "opened": true })),
-        Err(_) => Reply::Error(500, "the workbench did not start".to_string()),
-    }
-}
-
-/// One knob turn or model choice on the workbench: the session's style and
-/// model move, the file rewrites, and the count comes back for the page.
-/// Tracks the draft does not hold are the worker's -- head-stage work, one
-/// job at a time -- so this waits for each head pass rather than running it.
-fn apply_style(
-    s: &Arc<Session>,
-    tx: &mpsc::Sender<Job>,
-    b: &Bundle,
-    p: &style::Params,
-    choice: &review::Choice,
-    compare: &std::path::Path,
-) -> Result<review::Restyled> {
-    let mut wants: Vec<(String, String, u64)> = Vec::new();
-    for m in choice.compare.iter().chain(std::iter::once(&choice.model)) {
-        let mb = b.select(m)?;
-        wants.push((m.clone(), mb.trunk(), seed_for(&mb, p)));
-    }
-    loop {
-        let missing = {
-            let guard = s.draft.lock().unwrap();
-            let d = guard.as_ref().context("not drafted yet")?;
-            wants.iter().find(|(_, trunk, seed)| !holds(d, trunk, *seed)).cloned()
-        };
-        let Some((model, _, seed)) = missing else { break };
-        queue(s, tx, Job::Retrack(s.clone(), model, seed));
-        std::thread::sleep(Duration::from_millis(100));
-        let st = s.status.lock().unwrap();
-        if st.state == State::Failed {
-            anyhow::bail!("{}", st.error.clone().unwrap_or_default());
-        }
-    }
-    let mut guard = s.draft.lock().unwrap();
-    let d = guard.as_mut().context("not drafted yet")?;
-    let n = review_style(d, b, p, choice, compare)?;
-    *s.params.lock().unwrap() = *p;
-    s.style_rev.fetch_add(1, Ordering::Relaxed);
-    Ok(n)
+    Reply::Json(serde_json::json!({ "opened": true }))
 }
 
 /// Queue head-stage work for a session, once: a session already queued or
@@ -818,19 +728,18 @@ fn work(
             let mut st = s.status.lock().unwrap();
             st.state = State::Working;
             st.stage = None;
-            st.page = None;
+            st.waiting = None;
             st.error = None;
         }
         let result: Result<()> = match job {
             Job::Draft(_) => {
                 cli.videos = vec![s.video.clone()];
-                cli.no_browser = !s.browser;
                 (cli.crop_edit, cli.no_crop_edit) = match s.crop_edit {
                     Some(true) => (!cli.no_autocrop, false),
                     Some(false) => (false, true),
                     None => (false, false),
                 };
-                for_session(&b, &s).and_then(|bb| aim(&s, &cli, &cache_root).and_then(|cfg| {
+                for_session(&b, &s).and_then(|bb| aim(&s, &cache_root).and_then(|cfg| {
                     let mut vrs = VrMap::new();
                     if let Some(c) = &cfg {
                         vrs.insert(s.video.clone(), c.clone());
@@ -877,7 +786,7 @@ fn work(
         };
         let mut st = s.status.lock().unwrap();
         st.stage = None;
-        st.page = None;
+        st.waiting = None;
         match result {
             Ok(()) => st.state = State::Ready,
             Err(e) => {
@@ -893,17 +802,16 @@ fn work(
 }
 
 /// The VR aim a session drafts under: the console's own decision
-/// (`vr_need`), with the client's word in place of the picker's mark and
-/// `--vr`, and the aiming page in place of the console prompt. The sidecar
-/// the page saves is the one a console run of the same video reads.
-fn aim(s: &Session, cli: &Cli, cache_root: &std::path::Path) -> Result<Option<vr::Config>> {
+/// (`vr_need`), with the client's word in place of `--vr`, and no console prompt before the aiming window. The sidecar it saves
+/// is the one a console run of the same video reads.
+fn aim(s: &Session, cache_root: &std::path::Path) -> Result<Option<vr::Config>> {
     let force = match &s.ask {
         VrAsk::Flat => return Ok(None),
         VrAsk::Fixed(c) => return Ok(Some(c.clone())),
         VrAsk::Auto => false,
         VrAsk::Aim => true,
     };
-    let Some(need) = vr_need(&s.video, cache_root, force, force) else {
+    let (_, Some(need)) = vr_need(&s.video, cache_root, force, force) else {
         return Ok(None);
     };
     // answered before, and not asked to answer again: reuse in silence
@@ -911,8 +819,10 @@ fn aim(s: &Session, cli: &Cli, cache_root: &std::path::Path) -> Result<Option<vr
         let cfg = need.clip.cfg;
         return Ok((!cfg.skip).then_some(cfg));
     }
-    let mut done = vr::prep(vec![need.clip], !cli.no_browser, &|url| s.page("console.stage.vr", url))?;
-    let cfg = done.pop().map(|c| c.cfg).context("the aiming page returned no clip")?;
+    anyhow::ensure!(gui::can_open(), "this video wants aiming, and there is no display to aim on");
+    s.waiting("console.stage.vr");
+    let mut done = gui::aim(vec![need.clip])?;
+    let cfg = done.pop().map(|c| c.cfg).context("the aiming window returned no clip")?;
     let info = if cfg.skip {
         "not VR".to_string()
     } else {

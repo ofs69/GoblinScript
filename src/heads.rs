@@ -204,6 +204,7 @@ impl Drop for Heads {
 /// else, which is why it can own its sessions outright.
 struct Decode {
     head: Session,
+    pooled: PooledRows,
     env: Session,
     man: Manifest,
     /// The rows carrying a cut flag, ascending (`boundaries::cut_rows`).
@@ -242,6 +243,7 @@ impl Decode {
         let row_bytes = man.dim * man.grid * man.grid;
         Self {
             head,
+            pooled: PooledRows::default(),
             env,
             man,
             cut_rows,
@@ -296,9 +298,8 @@ impl Decode {
         }
     }
 
-    /// Forward rows `fs..fe`, keeping the outputs for `s..e`. The rows outside
-    /// `s..e` are context -- the short-tail lookback and the ctx padding -- and
-    /// recompute identically wherever forwards overlap.
+    /// Forward rows `fs..fe`, keeping the outputs for `s..e`. Only the row-local
+    /// pooling can be shared. The temporal trunk sees the full window each time.
     fn forward(&mut self, fs: usize, s: usize, e: usize, fe: usize) -> Result<()> {
         crate::cancel::check()?;
         let (n, off) = (fe - fs, s - fs);
@@ -307,7 +308,8 @@ impl Decode {
         let x = &self.buf[a..a + n * self.row_bytes];
         let cut = crate::boundaries::cut_flags(&self.cut_rows, fs, fe);
         let out = run_chunk(
-            &mut self.head, &mut self.env, &self.man, x, &cut, n, off, keep, self.has_conf, fs,
+            &mut self.head, &mut self.pooled, &mut self.env, &self.man,
+            x, &cut, n, off, keep, self.has_conf, fs,
         )?;
 
         self.vmarg.extend_from_slice(&out.vmarg);
@@ -411,11 +413,43 @@ fn env_base_draw(row: u64, seed: u64, hi: f64) -> f32 {
     (((z >> 11) as f64) * (-53f64).exp2() * hi) as f32
 }
 
+/// The suffix of the previous window that the next full window can reuse.
+/// Rows include the cut flag, in channel-major order, before the input projection.
+/// An empty buffer also covers graphs without a pooled output.
+#[derive(Default)]
+struct PooledRows {
+    start: usize,
+    rows: usize,
+    data: Vec<f32>,
+}
+
+impl PooledRows {
+    fn prefix(&self, fs: usize, n: usize, chunk: usize, ctx: usize) -> usize {
+        // A partial window can use a different CPU accumulation order. Evaluate
+        // its entire frontend, including the lookback of a short final chunk.
+        if self.start == fs && self.rows == 2 * ctx && n == chunk + self.rows {
+            self.rows
+        } else {
+            0
+        }
+    }
+
+    fn remember(&mut self, fs: usize, n: usize, overlap: usize, pooled: &[f32]) {
+        self.data.clear();
+        self.rows = overlap;
+        self.start = fs + n - overlap;
+        for channel in pooled.chunks_exact(n) {
+            self.data.extend_from_slice(&channel[n - overlap..]);
+        }
+    }
+}
+
 /// One chunk through the head, then the envelope stepped over its rows.
 /// `off..off + keep` is the owned slice; everything outside it is context.
 #[allow(clippy::too_many_arguments)]
 fn run_chunk(
     head: &mut Session,
+    pooled: &mut PooledRows,
     env: &mut Session,
     man: &Manifest,
     x: &[i8],
@@ -428,13 +462,33 @@ fn run_chunk(
     // keyed to it, so a chunk has to say where it starts
     fs: usize,
 ) -> Result<ChunkOut> {
-    let xs = vec![1i64, n as i64, man.dim as i64, man.grid as i64, man.grid as i64];
+    let prefix = pooled.prefix(fs, n, man.chunk, man.ctx);
+    let fresh = (n - prefix) as i64;
+    let xs = vec![1i64, fresh, man.dim as i64, man.grid as i64, man.grid as i64];
+    let x = &x[prefix * man.dim * man.grid * man.grid..];
     let xt = ort::value::TensorRef::from_array_view((xs, x)).map_err(ort_err)?;
-    let ct = ort::value::TensorRef::from_array_view((vec![1i64, n as i64], cut))
+    let ct = ort::value::TensorRef::from_array_view((vec![1i64, fresh], &cut[prefix..]))
         .map_err(ort_err)?;
-    let out = head
-        .run(ort::inputs!["x_i8" => xt, "cut" => ct])
-        .map_err(ort_err)?;
+    let out = if prefix > 0 {
+        let shape = [1, pooled.data.len() / prefix, prefix];
+        let pt = ort::value::TensorRef::from_array_view((shape, &pooled.data[..]))
+            .map_err(ort_err)?;
+        head.run(ort::inputs!["x_i8" => xt, "cut" => ct, "pooled_prefix" => pt])
+    } else {
+        head.run(ort::inputs!["x_i8" => xt, "cut" => ct])
+    }.map_err(ort_err)?;
+
+    let overlap = 2 * man.ctx;
+    if overlap > 0 && n >= overlap && off + keep + man.ctx == n && keep == man.chunk {
+        if let Some(value) = out.get("pooled") {
+            let (shape, data) = value.try_extract_tensor::<f32>().map_err(ort_err)?;
+            anyhow::ensure!(
+                shape.len() == 3 && shape[0] == 1 && shape[1] > 0 && shape[2] == n as i64,
+                "unexpected pooled head output shape {shape:?} for {n} rows"
+            );
+            pooled.remember(fs, n, overlap, data);
+        }
+    }
 
     let take = |name: &str| -> Result<Vec<f64>> {
         let (_s, v) = out[name].try_extract_tensor::<f32>().map_err(ort_err)?;
@@ -512,12 +566,11 @@ fn run_chunk(
 pub fn stream_cache(
     lat: &Latents,
     heads: &mut Heads,
-    mask: Option<Session>,
+    view: Option<&crate::viz::Viewport>,
     man: &Manifest,
     pb: &ProgressBar,
 ) -> Result<()> {
     let mut f = File::open(&lat.path).context("latent cache vanished")?;
-    let view = crate::viz::Viewport::spawn(mask, man.dim, man.grid);
     let mut raw = vec![0u8; man.chunk * lat.row_bytes];
     let mut done = 0usize;
     while done < lat.rows {
@@ -526,7 +579,9 @@ pub fn stream_cache(
         f.read_exact(&mut raw[..need])?;
         let rows: &[i8] =
             unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const i8, need) };
-        view.publish(&rows[(n / 2) * lat.row_bytes..(n / 2 + 1) * lat.row_bytes]);
+        if let Some(view) = view {
+            view.publish(&rows[(n / 2) * lat.row_bytes..(n / 2 + 1) * lat.row_bytes]);
+        }
         heads.push(rows)?;
         done += n;
         pb.set_position(done as u64);
@@ -562,7 +617,7 @@ fn tracks_of(
         (!a.is_empty()).then(|| (fill(a, 0.0), fill(b, 0.0)))
     };
     Tracks {
-        // confidence is already 0..1; keep NaN as "unknown" for the page, and
+        // confidence is already 0..1; keep NaN as "unknown" for the bench, and
         // empty where the bundle has no such head
         conf,
         vmarg: scaled(vmarg),
@@ -587,7 +642,21 @@ fn hold_shot_tails(vmarg: &mut [f64], shot_edges: &[usize]) {
 
 #[cfg(test)]
 mod tests {
-    use super::env_base_draw;
+    use super::{env_base_draw, PooledRows};
+
+    #[test]
+    fn pooling_reuses_only_the_exact_overlap_of_full_windows() {
+        let mut p = PooledRows::default();
+        assert_eq!(p.prefix(0, 6, 2, 2), 0);
+        p.remember(0, 4, 4, &[0., 1., 2., 3., 10., 11., 12., 13.]);
+        assert_eq!(p.prefix(0, 6, 2, 2), 4);
+        p.remember(0, 6, 4, &[0., 1., 2., 3., 4., 5., 10., 11., 12., 13., 14., 15.]);
+        assert_eq!(p.data, [2., 3., 4., 5., 12., 13., 14., 15.]);
+        assert_eq!(p.prefix(2, 6, 2, 2), 4);
+        assert_eq!(p.prefix(2, 5, 2, 2), 0);
+        assert_eq!(p.prefix(3, 6, 2, 2), 0);
+        assert_eq!(p.prefix(2, 6, 4, 1), 0);
+    }
 
     /// The base draw is the one place this decoder and `jepa_infer` could
     /// integrate a different ODE, and nothing else in either language would

@@ -6,6 +6,7 @@ __pycache__/
 
 # Rust build artifacts.
 target/
+.ui-lab/
 
 # Working files of an in-flight (or interrupted) draft; a finished draft
 # removes its own.

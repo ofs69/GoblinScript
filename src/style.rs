@@ -462,6 +462,7 @@ fn fit_emission_bias_bands(
     b
 }
 
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub struct Tracks {
     pub vmarg: Vec<f64>, // marginal velocity, pos-units/s (already * v_std)
     pub level: Vec<f64>, // position head, 0..100
@@ -473,7 +474,7 @@ pub struct Tracks {
     /// SECONDS per row (NaN = unforwarded); empty without the head.
     pub period: Vec<f64>,
     // per-row confidence [0,1] (NaN = unforwarded row); empty when the bundle
-    // has no conf head. Read only by the review page, never by styling -- it is
+    // has no conf head. Read only by the bench, never by styling -- it is
     // a property of the frozen trunk, so a re-style never changes it.
     pub conf: Vec<f64>,
 }
@@ -697,13 +698,6 @@ impl Dwells {
     pub fn plat_soft(self, manifest: (f64, f64)) -> (f64, f64) {
         (self.ramp_start(manifest), manifest.1)
     }
-    pub fn cycle(self) -> Self {
-        match self {
-            Dwells::Cautious => Dwells::Normal,
-            Dwells::Normal => Dwells::Eager,
-            Dwells::Eager => Dwells::Cautious,
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
             Dwells::Cautious => "cautious",
@@ -740,13 +734,6 @@ impl Stillness {
             Stillness::Low => 8.0,
             Stillness::Normal => manifest,
             Stillness::High => 26.0,
-        }
-    }
-    pub fn cycle(self) -> Self {
-        match self {
-            Stillness::Low => Stillness::Normal,
-            Stillness::Normal => Stillness::High,
-            Stillness::High => Stillness::Low,
         }
     }
     pub fn label(self) -> &'static str {
@@ -846,14 +833,6 @@ impl DepthUniformity {
             DepthUniformity::Locked => Some(DepthParams { dose: 0.85, window_s: 20.0 }),
         }
     }
-    pub fn cycle(self) -> Self {
-        match self {
-            DepthUniformity::Off => DepthUniformity::Subtle,
-            DepthUniformity::Subtle => DepthUniformity::Even,
-            DepthUniformity::Even => DepthUniformity::Locked,
-            DepthUniformity::Locked => DepthUniformity::Off,
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
             DepthUniformity::Off => "off",
@@ -911,7 +890,7 @@ pub struct Params {
     ///
     /// It is not a styling knob and it does not reach the styler -- it feeds
     /// the envelope graph, upstream of everything else here. It travels with
-    /// the other choices because this struct is what the page sends and what
+    /// the other choices because this struct is what a client sends and what
     /// a settings file remembers, and because it IS a choice about the
     /// output; the draft loop notices when it moves and re-runs the head
     /// stage before styling. `u64::MAX` means "whatever the bundle says",
@@ -934,8 +913,8 @@ pub struct Params {
     pub cut_ease: f64,
     /// EXPERT override for where the dwell lock's confidence ramp STARTS
     /// (0..1): `Some` uses this raw value in place of whatever `dwells` would
-    /// resolve to. This is the numeric knob behind the review page's expert
-    /// mode, and it moves the same axis the preset does -- an override that
+    /// resolve to. This is the number behind the bench's fine
+    /// tuning, and it moves the same axis the preset does -- an override that
     /// stood on a different field would leave the dropdown beside it
     /// selecting something else.
     pub dwell_ramp: Option<f64>,
@@ -1004,41 +983,46 @@ impl Params {
     }
 }
 
+impl Params {
+    /// What a draft is styled with when nobody says otherwise.
+    pub const HOUSE: Params = Self {
+        style: Style::Composed,
+        dwells: Dwells::Normal,
+        stillness: Stillness::Normal,
+        intensity: 1.0,
+        env_seed: u64::MAX,
+        range: (0.0, 100.0),
+        max_speed: MAX_POS_RATE,
+        cut_ease: CUT_EASE,
+        dwell_ramp: None,
+        still_eps: None,
+        depth: DepthUniformity::Off,
+        depth_dose: None,
+        depth_window: None,
+        filler_gap_s: 0.0,
+        filler_min_real_s: 1.0,
+        filler_real_v: 45.0,
+        filler_model_w: 1.0,
+        filler_rate: 40.0,
+        filler_amp: 15.0,
+        filler_ramp_s: 0.0,
+        filler_max_bridge_s: 5.0,
+        filler_sway: 0.15,
+        filler_sway_s: 16.0,
+        filler_pattern: FillerPattern::Steady,
+        filler_burst: 4,
+        filler_rest_s: 2.0,
+    };
+}
+
 impl Default for Params {
     fn default() -> Self {
-        Self {
-            style: Style::Composed,
-            dwells: Dwells::Normal,
-            stillness: Stillness::Normal,
-            intensity: 1.0,
-            env_seed: u64::MAX,
-            range: (0.0, 100.0),
-            max_speed: MAX_POS_RATE,
-            cut_ease: CUT_EASE,
-            dwell_ramp: None,
-            still_eps: None,
-            depth: DepthUniformity::Off,
-            depth_dose: None,
-            depth_window: None,
-            filler_gap_s: 0.0,
-            filler_min_real_s: 1.0,
-            filler_real_v: 45.0,
-            filler_model_w: 1.0,
-            filler_rate: 40.0,
-            filler_amp: 15.0,
-            filler_ramp_s: 0.0,
-            filler_max_bridge_s: 5.0,
-            filler_sway: 0.15,
-            filler_sway_s: 16.0,
-            filler_pattern: FillerPattern::Steady,
-            filler_burst: 4,
-            filler_rest_s: 2.0,
-        }
+        Self::HOUSE
     }
 }
 
 /// The CLI flags that reproduce `p` -- what the console echoes after a review
-/// and what the review page displays. One formatter, so they cannot drift.
+/// and what the bench displays. One formatter, so they cannot drift.
 pub fn flags_line(p: &Params) -> String {
     // An expert override replaces its preset flag -- `--dwell-ramp 0.70`
     // instead of `--dwells normal`, so the line reproduces exactly what ran.
@@ -2520,9 +2504,181 @@ pub fn pin_actions(actions: &[Action], pins: &[Action]) -> Vec<Action> {
     out
 }
 
+/// A vertex this close to a point set in the editor is the same one. Closer than
+/// two rows of the model's clock, so a point never takes its neighbours along.
+pub const POINT_TOL_MS: i64 = 30;
+
+/// `points` laid into a list as they are. Nothing else moves; a vertex a point
+/// lies on makes way for it.
+pub fn place(actions: &[Action], points: &[Action]) -> Vec<Action> {
+    let mut out: Vec<Action> = actions
+        .iter()
+        .filter(|a| points.iter().all(|p| (a.at - p.at).abs() >= POINT_TOL_MS))
+        .chain(points)
+        .copied()
+        .collect();
+    out.sort_by_key(|a| a.at);
+    out
+}
+
+/// A stretch of a script that another model writes, on the source clock.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Passage {
+    pub from: i64,
+    pub to: i64,
+    /// The model, by pack name.
+    pub pack: String,
+}
+
+impl Passage {
+    pub fn holds(&self, t: i64) -> bool {
+        (self.from..=self.to).contains(&t)
+    }
+}
+
+/// `own` with the stretch from `from` to `to` out of `other`. Every action
+/// outside of the stretch stays as it is. Where the two lists meet, a move
+/// faster than `ease` is a jolt neither model asked for, and the vertices of
+/// `other` next to it go until it is slower, as at a shot cut (`cut_ease`). A
+/// move as fast as one the two make there by themselves is none, and a vertex
+/// that is in `keep` stays.
+pub fn lay_in(own: &[Action], other: &[Action], from: i64, to: i64, ease: f64, keep: &[Action]) -> Vec<Action> {
+    let speed = |a: Action, b: Action| (b.pos - a.pos).abs() as f64 * 1000.0 / (b.at - a.at).max(1) as f64;
+    let ease = if ease > 0.0 { ease } else { MAX_POS_RATE };
+    let (i, j) = (own.partition_point(|a| a.at < from), own.partition_point(|a| a.at <= to));
+    let (mut a, mut z) = (other.partition_point(|a| a.at < from), other.partition_point(|a| a.at <= to));
+    // how fast a list goes by itself across the gap before vertex `n`
+    let across = |l: &[Action], n: usize| if n > 0 && n < l.len() { speed(l[n - 1], l[n]) } else { 0.0 };
+    let jolts = |p: Action, q: Action, by: f64| speed(p, q) > ease.max(by);
+    let (into, out) = (across(own, i), across(own, j));
+    while i > 0 && a < z && !keep.contains(&other[a]) && jolts(own[i - 1], other[a], into.max(across(other, a))) {
+        a += 1;
+    }
+    while j < own.len() && a < z && !keep.contains(&other[z - 1]) && jolts(other[z - 1], own[j], out.max(across(other, z))) {
+        z -= 1;
+    }
+    [&own[..i], &other[a..z], &own[j..]].concat()
+}
+
+/// What a hand changed on a draft, on the source clock: vertices placed, the
+/// model's own vertices taken out, and passages given to another model. It
+/// lies over whatever the knobs make, so turning one keeps every edit.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Edits {
+    /// Vertices the script is bent toward (`pin_actions`): what the API sends.
+    pub pins: Vec<Action>,
+    /// Vertices set in the editor. Each one stands where it was put and leaves
+    /// all others where they are.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Action>,
+    /// Times of pins whose own vertex a hand has moved or taken out. What the
+    /// pin bends stays bent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lifted: Vec<i64>,
+    /// Times of model vertices that go. A re-style can move a reversal by a
+    /// row, so a cut takes the nearest vertex within `PIN_TOL_MS` of it.
+    pub cuts: Vec<i64>,
+    /// In order, and none over another. One model's list knows nothing of
+    /// them: whoever has the models at hand joins the lists (`lay_in`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passages: Vec<Passage>,
+}
+
+impl Edits {
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty() && self.points.is_empty() && self.cuts.is_empty() && self.passages.is_empty()
+    }
+
+    /// Every vertex a hand set, and that is still there.
+    pub fn set(&self) -> Vec<Action> {
+        self.pins.iter().filter(|p| !self.lifted.contains(&p.at)).chain(&self.points).copied().collect()
+    }
+
+    /// Put a point down.
+    pub fn place(&mut self, p: Action) {
+        self.points = place(&self.points, &[p]);
+    }
+
+    /// Take the vertex at a time out, whoever placed it.
+    pub fn lift(&mut self, at: i64) {
+        if let Some(i) = self.points.iter().position(|p| p.at == at) {
+            self.points.remove(i);
+        } else {
+            let pinned = self.pins.iter().any(|p| p.at == at) && !self.lifted.contains(&at);
+            let list = if pinned { &mut self.lifted } else { &mut self.cuts };
+            if !list.contains(&at) {
+                list.push(at);
+            }
+        }
+    }
+
+    /// Take back what a hand set at a time: what was there before returns.
+    pub fn unset(&mut self, at: i64) {
+        self.points.retain(|p| p.at != at);
+        self.pins.retain(|p| p.at != at);
+        for l in [&mut self.cuts, &mut self.lifted] {
+            l.retain(|t| (t - at).abs() >= POINT_TOL_MS);
+        }
+    }
+
+    /// Give a passage to a model. What another passage had of it is the new
+    /// one's now.
+    pub fn give(&mut self, p: Passage) {
+        let mut all: Vec<Passage> = Vec::with_capacity(self.passages.len() + 2);
+        for q in self.passages.drain(..) {
+            if q.to < p.from || q.from > p.to {
+                all.push(q);
+                continue;
+            }
+            if q.from < p.from {
+                all.push(Passage { to: p.from - 1, ..q.clone() });
+            }
+            if q.to > p.to {
+                all.push(Passage { from: p.to + 1, ..q });
+            }
+        }
+        all.push(p);
+        all.sort_by_key(|q| q.from);
+        self.passages = all;
+    }
+
+    /// The edits as one model's own list gets them: every pin and point, which
+    /// are places both lists go through, and the cuts made on its vertices. `None`
+    /// is the script's own model.
+    pub fn of(&self, pack: Option<&str>) -> Edits {
+        let whose = |c: i64| self.passages.iter().find(|p| p.holds(c)).map(|p| p.pack.as_str());
+        Edits {
+            pins: self.pins.clone(),
+            cuts: self.cuts.iter().copied().filter(|c| whose(*c) == pack).collect(),
+            passages: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// The model's list with the edits laid over it.
+    pub fn apply(&self, actions: &[Action]) -> Vec<Action> {
+        let mut left = actions.to_vec();
+        for &c in &self.cuts {
+            let near = left
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, a)| (a.at - c).abs())
+                .filter(|(_, a)| (a.at - c).abs() as f64 <= PIN_TOL_MS)
+                .map(|(i, _)| i);
+            if let Some(i) = near {
+                left.remove(i);
+            }
+        }
+        let mut bent = pin_actions(&left, &self.pins);
+        bent.retain(|a| !(self.lifted.contains(&a.at) && self.pins.contains(a)));
+        place(&bent, &self.points)
+    }
+}
+
 /// The written list's level at `t`, linear between vertices and flat past
 /// the ends.
-fn level_at(actions: &[Action], t: f64) -> f64 {
+pub fn level_at(actions: &[Action], t: f64) -> f64 {
     if actions.is_empty() {
         return 50.0;
     }
@@ -2583,6 +2739,53 @@ fn rdp(actions: &[Action], eps: f64) -> Vec<Action> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    fn saw(from: i64, to: i64, step: i64, lo: i64, hi: i64) -> Vec<Action> {
+        (0..=(to - from) / step).map(|i| Action { at: from + i * step, pos: if i % 2 == 0 { lo } else { hi } }).collect()
+    }
+
+    /// A passage changes nothing outside of itself, is the other model's
+    /// inside, and the two meet without a jolt.
+    #[test]
+    fn a_passage_leaves_the_rest_alone() {
+        let (own, other) = (saw(0, 20_000, 500, 10, 60), saw(130, 20_000, 400, 40, 100));
+        for (from, to) in [(5000, 9000), (0, 3000), (15_100, 20_000), (0, 20_000), (7001, 7502), (-50, 90)] {
+            let got = lay_in(&own, &other, from, to, CUT_EASE, &[]);
+            let out = |l: &[Action]| l.iter().filter(|a| a.at < from || a.at > to).copied().collect::<Vec<_>>();
+            assert_eq!(out(&got), out(&own), "{from}..{to}");
+            assert!(got.iter().filter(|a| a.at >= from && a.at <= to).all(|a| other.contains(a)));
+            assert!(got.windows(2).all(|w| w[0].at < w[1].at));
+            let fastest = got.windows(2).map(|w| (w[1].pos - w[0].pos).abs() as f64 * 1000.0 / (w[1].at - w[0].at) as f64).fold(0.0, f64::max);
+            assert!(fastest <= CUT_EASE.max(150.0) + 1e-9, "{from}..{to}: {fastest}");
+        }
+        // the same script twice is the same script, however fast it is
+        let fast = saw(0, 20_000, 200, 0, 100);
+        assert_eq!(lay_in(&fast, &fast, 5000, 9100, CUT_EASE, &[]), fast);
+        // a jolt that somebody set stays
+        let pin = Action { at: 5010, pos: 100 };
+        let mut pinned = other.clone();
+        pinned.retain(|a| (a.at - pin.at).abs() > 60);
+        pinned.push(pin);
+        pinned.sort_by_key(|a| a.at);
+        assert!(lay_in(&own, &pinned, 5005, 9000, CUT_EASE, &[pin]).contains(&pin));
+        assert!(!lay_in(&own, &pinned, 5005, 9000, CUT_EASE, &[]).contains(&pin));
+    }
+
+    #[test]
+    fn the_last_passage_wins_and_none_overlap() {
+        let p = |from, to, pack: &str| Passage { from, to, pack: pack.into() };
+        let mut e = Edits::default();
+        e.give(p(1000, 9000, "a"));
+        e.give(p(3000, 5000, "b"));
+        assert_eq!(e.passages, [p(1000, 2999, "a"), p(3000, 5000, "b"), p(5001, 9000, "a")]);
+        e.give(p(0, 9500, "c"));
+        assert_eq!(e.passages, [p(0, 9500, "c")]);
+        assert!(!e.is_empty());
+        // a cut belongs to the list its vertex was in
+        e.cuts = vec![100, 9600];
+        assert_eq!((e.of(None).cuts, e.of(Some("c")).cuts), (vec![9600], vec![100]));
+    }
+
 
     /// The decode under a CONSTANT prior. Deploy always fits a per-row one (a
     /// band-fitted bias differs row to row), so this is the tests' own way of
@@ -2707,11 +2910,61 @@ mod tests {
         assert_eq!(pin_actions(&model, &[]), model);
     }
 
+    /// Dragging a peak of a fast zigzag must not lift the valleys beside it.
+    #[test]
+    fn a_point_set_by_hand_moves_nothing_else() {
+        let a = |at: i64, pos: i64| Action { at, pos };
+        let zigzag: Vec<Action> = (0..17).map(|i| a(i * 250, if i % 2 == 0 { 10 } else { 90 })).collect();
+        let others = |l: &[Action], gone: &[i64]| l.iter().filter(|a| !gone.contains(&a.at)).copied().collect::<Vec<_>>();
+        let mut e = Edits::default();
+        e.lift(1750);
+        e.place(a(1790, 60));
+        let got = e.apply(&zigzag);
+        assert_eq!(got.len(), zigzag.len());
+        assert!(got.contains(&a(1790, 60)));
+        assert_eq!(others(&got, &[1790]), others(&zigzag, &[1750]));
+        // the model puts its reversal a row off after a restyle: still one point
+        let mut off = zigzag.clone();
+        off[7].at += 33;
+        assert_eq!(others(&e.apply(&off), &[1790]), others(&zigzag, &[1750]));
+        // moved again, taken out, taken back
+        e.lift(1790);
+        e.place(a(1700, 95));
+        assert_eq!((e.points.as_slice(), e.cuts.as_slice()), (&[a(1700, 95)][..], &[1750][..]));
+        e.lift(1700);
+        assert_eq!(e.apply(&zigzag), others(&zigzag, &[1750]));
+        e.place(a(1750, 40));
+        e.unset(1750);
+        assert_eq!(e.apply(&zigzag), zigzag);
+        assert!(e.is_empty());
+    }
+
+    /// A pin of an earlier version bends what is around it, and goes on doing so
+    /// when its own vertex is moved.
+    #[test]
+    fn moving_an_old_pin_leaves_what_it_bent() {
+        let a = |at: i64, pos: i64| Action { at, pos };
+        let zigzag: Vec<Action> = (0..9).map(|i| a(i * 250, if i % 2 == 0 { 10 } else { 60 })).collect();
+        let mut e = Edits { pins: vec![a(750, 90)], ..Default::default() };
+        let was = e.apply(&zigzag);
+        assert_ne!(was[2], zigzag[2]);
+        e.lift(750);
+        e.place(a(800, 20));
+        let got = e.apply(&zigzag);
+        assert_eq!(got.len(), was.len());
+        assert!(got.iter().zip(&was).all(|(g, w)| g == w || (*g == a(800, 20) && *w == a(750, 90))));
+        assert_eq!(e.set(), [a(800, 20)]);
+        // nothing but what is used goes into the file
+        let j = serde_json::to_string(&Edits { cuts: vec![5], ..Default::default() }).unwrap();
+        assert_eq!(j, r#"{"pins":[],"cuts":[5]}"#);
+        assert_eq!(serde_json::from_str::<Edits>(&j).unwrap().cuts, [5]);
+    }
+
     /// What the emission-prior fit costs at the length that hurts, printed
     /// rather than asserted: 2 hours on the 30 Hz grid, which is the whole
     /// window (`bias_fit_s` is 8000 s) and therefore 216,000 rows behind every
     /// one of the bisection's ~64 probes. This is the dominant term in a review
-    /// re-style, and the reason a knob on a long video used to stall the page.
+    /// re-style, and the reason the bench never waits for one.
     /// `cargo test --release -- --ignored fit_cost --nocapture`.
     #[test]
     #[ignore]

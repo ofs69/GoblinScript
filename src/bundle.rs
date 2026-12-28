@@ -68,6 +68,7 @@ pub fn pin_attention_kernel() {
 /// manifest JSON carries more keys than this struct (values baked into the
 /// graphs, e.g. `tcn_ch`, `pos_temp`); serde skips what Rust has no use for.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub struct Manifest {
     pub bundle_version: u32,
     /// The pack this manifest was resolved from, and its one-line label. A
@@ -239,6 +240,7 @@ fn default_period_cap_s() -> f64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub struct Graphs {
     pub encoder: String,
     pub transnet: String,
@@ -250,6 +252,7 @@ pub struct Graphs {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub struct Transcode {
     pub height: u32,
     pub fps: f64,
@@ -258,6 +261,7 @@ pub struct Transcode {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub struct Heads {
     pub pos: bool,
     pub env: bool,
@@ -363,6 +367,7 @@ impl Manifest {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub struct Transnet {
     /// TransNetV2's fixed input frame size.
     pub input_h: usize,
@@ -386,6 +391,7 @@ pub struct Transnet {
 /// `resolve` folds the perception and one pack into the flat `Manifest`
 /// every stage consumes, so `man.<field>` means what it always meant.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub struct BundleFile {
     pub bundle_version: u32,
     pub packs: BTreeMap<String, serde_json::Value>,
@@ -528,6 +534,26 @@ pub struct Bundle {
     /// The run's own authorship seed (`--env-seed`), when it named one:
     /// laid over every pack's `env_seed`, so a `select` keeps it.
     seed: Option<u64>,
+}
+
+#[cfg(feature = "ui-lab")]
+impl Bundle {
+    /// Only UI metadata. No sessions, graph data or on-disk bundle.
+    pub(crate) fn lab() -> Self {
+        Self {
+            manifest: Manifest {
+                pack: "Atlas".into(), grid_fps: 30., row_hz: 30., grid: 24,
+                dim: 32, still_eps: 0.02, plat_soft: [0.35, 0.9], env_seed: 4781,
+                ..Default::default()
+            },
+            file: Arc::new(BundleFile {
+                default: "Atlas".into(),
+                packs: ["Atlas", "Birch"].into_iter().map(|n| (n.into(), serde_json::Value::Null)).collect(),
+                ..Default::default()
+            }),
+            encoder: Arc::default(), transnet: Arc::default(), packs: Arc::default(), seed: None,
+        }
+    }
 }
 
 #[cfg(feature = "embed")]

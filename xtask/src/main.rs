@@ -190,85 +190,91 @@ const README_COMMON: &str = r#"
 
 [ PUTTING THEM TO WORK ]------------------------------------------------
 
-  %START% A picker opens in the terminal: browse
-  with the arrow keys, select with Space or Enter, press S to set them
-  going. In a crowded folder, / filters by name and A grabs every video at
-  once, and each folder shows how many of its videos already have a script.
-  The picker reopens wherever you left it, even across launches.
+  %START% The window opens on your videos: tick the
+  ones you want scripts for, or drop them on the window, and press Draft.
+  Filter finds a video by name, and each video shows whether it already
+  has a script. The window reopens where you left it.
 
-  Space on a FOLDER takes every video sitting in it, so a fresh drop of
-  clips goes in without stepping inside. Just that one folder: videos in
-  the folders below it are left alone, and you pick those by going in.
+  Got a link instead of a file? Press Paste link, and the goblins fetch it
+  into the folder you are looking at. That one needs yt-dlp (see WHAT THE
+  GOBLINS NEED).
 
-  Got a link instead of a file? Press L, paste it, and the goblins fetch it
-  into the folder you are looking at and then draft it like anything else.
-  That one needs yt-dlp (see WHAT THE GOBLINS NEED) -- without it there is
-  no L on the keys line and nothing else changes.
+  Open Model in Videos or Edit. The check marks your current choice.
+  Click a star to set the default for next time. Your current choice and
+  queued drafts stay as they are. Click the star again to clear it.
 
-  Ctrl-C stops. Whatever the goblins had finished is kept, so running that
-  video again resumes instead of starting over.
+  The queue shows the speed of the current stage. At 4x, one second of
+  work covers four seconds of video. A finished draft shows its overall
+  speed, excluding time spent waiting for your input.
 
-  The goblins put a record on while they work. T cycles the colour scheme,
-  M the sound (music, then blips only, then silence), and while the music
-  is playing V sets the volume and N skips a track -- all of it remembered
-  for next time, and all of it working mid-draft. A long job should not
-  have to wait for the volume.
+  The queue shows how far each video is, and it says so when one needs you.
+  You can pause it, change its order, or close the window: the queue is
+  still there next time, and a video that was stopped resumes instead of
+  starting over.
+
+  Settings holds the language, the sound (music, effects only, or silence),
+  the volume and the size of everything in the window. F1 lists the keys,
+  for those who would rather not reach for the mouse. H hides the pictures
+  of your videos until you press it again.
+
+  Any key or click skips the splash, and Settings turns it off.
 
 
 [ SPEAKING YOUR LANGUAGE ]----------------------------------------------
 
   The goblins speak whatever your machine speaks, if a phrasebook for it
   sits in the languages folder beside the exe. English and Chinese ship
-  with them; G in the picker moves between the ones you have, and the
-  choice is remembered. --lang zh-CN picks one from a command line.
+  with them; Settings lists the ones you have, and the choice is
+  remembered. --lang zh-CN picks one from a command line.
 
   Not there yours? Copy languages/en-US.json, name it for your language
   (languages/de-DE.json, say), and translate the right-hand side of every
   line -- leave the left-hand names and anything in {braces} alone. Save
-  it and start the app: your language is on the G key. Nothing to build,
+  it and start the app: your language is under Settings. Nothing to build,
   and a line you have not got to yet simply comes out in English.
 
 
 [ WHAT THE GOBLINS WATCH ]----------------------------------------------
 
-  Before they start, your browser opens on the crop page. It draws, on each
-  shot of the video, the part of the picture the goblins are about to
-  watch: they see only what is inside that box, which is what lets them
-  read a small piece of a wide frame.
+  Before they draft, the queue asks you to check the crop: the part of the
+  picture the goblins are about to watch, shot by shot. They see only what
+  is inside that frame, which is what lets them read a small piece of a
+  wide picture. They find the crop of every video first, so you answer all
+  of it in one go. If you do not come, they go ahead with their own crops
+  after five minutes.
 
-  If the box is on the action, click the green button and they go to work.
-  If it is not, drag the box onto the action first, or drag a corner to
-  change its size. "Use for all shots" puts one box on the whole video.
-  "Let the goblins pick" puts their own box back.
+  If the frame is on the action, press "Draft with this crop". If it is
+  not, drag it onto the action first, or drag a corner to change its size.
+  "Use this crop for all shots" puts one frame on the whole video, and
+  "Reset this crop" puts the goblins' own back.
 
-  Drag the bar under the picture to move through the video, or press Space
-  to play it. The left and right arrows step one frame, with Shift one
-  second; the up and down arrows go from shot to shot. L plays one shot
-  again and again while you move the box on it, and G shows you only what
-  is inside the box -- the picture as the goblins get it.
+  Drag along the bar under the picture to move through the video, or press
+  Space to play it. "Loop shot" plays one shot again and again while you
+  move the frame on it, and "Show only the crop" is the picture as the
+  goblins get it.
 
   What you draw is kept for that video. A new version of GoblinScript, or
-  new goblins, do not throw it away. K in the picker turns the page off for
-  a batch that runs alone; --no-crop-edit does the same from a command
-  line, and the goblins then use the box they picked.
+  new goblins, do not throw it away. Clear "Let me check each crop" for a
+  batch that runs alone; --no-crop-edit does the same from a command line,
+  and the goblins then use the crop they picked.
 
 
-[ THE REVIEW BENCH ]----------------------------------------------------
+[ THE EDITING BENCH ]---------------------------------------------------
 
-  When the drafting is done, your browser opens on the review page: the
-  video plays with the scripted motion overlaid, and turning a knob (style,
-  dwell confidence, stillness, depth uniformity, intensity, or a gap filler
-  that scrawls a rhythm through the passages with no motion in them)
-  rewrites the script in milliseconds. Press Done when it looks right.
+  When a draft is ready, Edit plays the video with the script under it.
+  Turning a knob (style, depth, holds, stillness, intensity, or a gap
+  filler that scrawls a rhythm through the passages with no motion in them)
+  rewrites the script in milliseconds. "Fine tuning" opens the numbers
+  behind the presets. You can also drag any point of the script yourself.
 
-  The strip under the video is a speed heatmap of the script. Left and
-  right arrows step a frame at a time, up and down jump reversal to
-  reversal, space plays and pauses. Fine tuning opens the raw number behind
-  each preset, right beside the preset it overrides. Review several videos
-  at once and each keeps its own style.
+  "Compare" lays a second script under yours: another model's, the one that
+  was there before, a file, or a copy you kept. "Switch to it" swaps the
+  two while the video plays, and the playhead stays where it is. If the
+  other model is better in one place only, "Use here" takes that passage.
 
-  Nothing leaves the machine. The page is served to your own browser and
-  to nothing else.
+  Left and right arrows step a frame at a time, up and down go from stroke
+  to stroke, Space plays and pauses. Every video keeps its own style, and
+  the file on disk is always current, so your own player works alongside.
 
 
 [ VR VIDEOS ]-----------------------------------------------------------
@@ -277,25 +283,23 @@ const README_COMMON: &str = r#"
   warped 360-degree bubble, and a goblin has only ever watched ordinary
   flat footage. So it asks you where to look, once.
 
-  Hand it a VR video and it says so, then opens a page showing one flat
-  view cut out of the bubble. Drag the picture to aim it, the way you would
-  turn your head in a headset, until the action sits in frame. That is the
-  whole job.
+  Hand it a VR video and the queue says it needs aiming. You see one flat
+  view cut out of the bubble. Drag the picture, the way you would turn your
+  head in a headset, until the action sits in the middle. That is the whole
+  job.
 
-  The filmstrip underneath is that same aim at ten moments across the
-  video: every cell should still hold the action, which is how you know one
-  aim covers the lot. B loops about two seconds of real motion, and you can
-  keep aiming while it runs. I and O mark a start and an end if you only
-  want a stretch of a long video -- the funscript is still timed to the
-  full-length original either way.
+  The film strip underneath is that same aim at moments across the video:
+  every picture should still hold the action, which is how you know one aim
+  covers the lot. "Watch 2 s" loops two seconds of real motion, and you can
+  keep aiming while it runs. "Start here" and "End here" pick a stretch of
+  a long video -- the script is still timed to the full-length original
+  either way.
 
-  Press Done and the goblins get to work. Several VR videos in one batch
-  are aimed in the same sitting, so the drafting afterwards runs
-  unattended. Your aim is remembered and never asked for twice. If a video
-  is flagged as VR by mistake, press K and it is drafted as ordinary
-  footage. If one is NOT spotted -- it plays as a warped bubble in your
-  player but the goblins called it flat -- press B on it in the picker and
-  it gets the aiming page anyway.
+  Press "Draft with this view" and the goblins get to work. Your aim is
+  remembered and never asked for twice. If a video is taken for VR by
+  mistake, "This is not VR" drafts it as ordinary footage. If one is NOT
+  spotted -- it plays as a warped bubble in your player but the goblins
+  called it flat -- tick "This is a VR video" before you draft it.
 
 
 [ FROM A COMMAND LINE ]-------------------------------------------------
@@ -304,7 +308,7 @@ const README_COMMON: &str = r#"
   goblinscript a.mp4 b.mp4 c.mp4          several, one after another
   goblinscript D:\clips                   every video in that folder
   goblinscript video.mp4 --out D:\scripts put the scripts elsewhere
-  goblinscript video.mp4 --review         review in the browser after
+  goblinscript video.mp4 --review         open it for editing after
   goblinscript video.mp4 --no-vr          never stop to ask about VR
   goblinscript video.mp4 --dwells cautious --intensity 1.2
   goblinscript "https://..."              fetch the link, then draft it
@@ -315,19 +319,19 @@ const README_COMMON: &str = r#"
   bare -- is handed to yt-dlp untouched, so its own options are all still
   yours.
 
-  Style can be set directly (see --help); the review page prints the flags
-  that reproduce whatever you settled on. Your own player works alongside
-  it too -- the file on disk is always current.
+  Style can be set directly (see --help), and every script records the
+  settings that wrote it.
 
 
 [ HOUSE RULES ]---------------------------------------------------------
 
   Your existing scripts are safe. A video that already has a .funscript
-  beside it is skipped, and says so, and is never overwritten -- press F in
-  the picker (or pass --force) if you DO want it replaced.
+  beside it is skipped, and says so, and is never overwritten -- tick
+  "Replace existing scripts" (or pass --force) if you DO want it replaced.
+  One you made or changed by hand is then kept as .funscript.bak.
 
-  The video file itself is never modified. Nothing is uploaded, and no
-  internet connection is needed at any point.
+  The video file itself is never modified. Nothing is uploaded, and only
+  fetching a link needs the internet.
 
 
 [ WHAT THE GOBLINS NEED ]-----------------------------------------------
@@ -343,8 +347,9 @@ const README_COMMON: &str = r#"
 [ THE SCRATCH FOLDER ]--------------------------------------------------
 
   While they work, the goblins keep their scratch files in cache/ next to
-  the exe, and clear a video's away once its script is written. A draft
-  that crashed or was interrupted keeps them, which is what lets it resume.
+  the exe. A video's are cleared when you remove it from the queue, or, from
+  a command line, once its script is written. A draft that was interrupted
+  keeps them, which is what lets it resume.
 
   --cache DIR moves the folder elsewhere. --keep-cache keeps it even after
   success, so a later re-draft of the same video skips the heavy work.
@@ -383,8 +388,7 @@ const NEEDS_LINUX: &str = r"  Linux ..................... x86-64, Ubuntu 24.04 o
   ffmpeg, on PATH ........... sudo apt install ffmpeg
                              (or your distribution's own package)
   yt-dlp, for links ......... sudo apt install yt-dlp
-                             (optional, and only for pasting links: without
-                             it the goblins never offer to fetch one)
+                             (optional, and only for pasting links)
   The .so from this zip ..... kept in the folder with goblinscript";
 
 /// The operator's guide for one package: the common text with its platform
@@ -397,7 +401,7 @@ fn readme(ver: &str, windows: bool, cuda: bool) -> String {
     let start = if windows {
         "Double-click goblinscript.exe."
     } else {
-        "Run ./goblinscript in a terminal."
+        "Start ./goblinscript."
     };
     const CARD_CUDA: &str = "NVIDIA, GTX 10 series or newer, with NVIDIA's\n                             own driver, version 525 or newer";
     let needs = if windows {
@@ -561,12 +565,10 @@ fn readme_cuda(windows: bool) -> String {
     }
 }
 
-/// The README's crown: the app's own boot screen, because that IS the brand.
-/// Everything else GoblinScript wears is a 1987 machine warming up -- the POST
-/// report in `bios.rs`, the phosphor palettes, the mascot beside the copyright
-/// block -- so the zip opens on the same screen, down to the `bios.rs` column
-/// arithmetic (labels dotted out to 34, values padded to 26, the real status
-/// chips). The joke is entirely in the readings.
+/// The README's crown: the name as the window's splash has it, over the boot
+/// screen a console run prints, down to the `bios.rs` column arithmetic (labels
+/// dotted out to 34, values padded to 26, the real status chips). The joke is
+/// entirely in the readings.
 ///
 /// A raw string so every backslash of the mascot survives unescaped. Keep it
 /// pure ASCII and no wider than the 72 columns below: this file is read in
@@ -597,11 +599,10 @@ const GOBLIN_ART: &str = r"
     / \
   --------------------------------------------------------------------
   Memory test ....................... 640 KB (that's plenty)     [ OK ]
-  Goblin crew ....................... 6 on duty                  [ OK ]
+  Goblin crew ....................... 1 chief, 4 in the band     [ OK ]
+  Copper bars ....................... polished                   [ OK ]
   Cocoa reserves .................... 2 mugs, still warm         [ OK ]
-  Crayons ........................... sharpened                  [ OK ]
-  Record on the deck ................ side B                     [ OK ]
-  Scratch store ..................... 1 draft held               [ OK ]
+  Crayons ........................... retired                    [ OK ]
   Naps taken ........................ 1 (brief)                  [WARN]
   Accelerator chain ................. the good graphics card     [ OK ]
   Scripts scrawled .................. more than anyone asked for [ OK ]

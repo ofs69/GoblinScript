@@ -1,9 +1,7 @@
 //! Stopping a draft in flight.
 //!
-//! The console is read by the live display's render thread while a draft runs
-//! (`main::render_loop`), so the user's Ctrl-C arrives as a KEY, not a signal --
-//! raw mode is what makes M/V work mid-draft, and it takes the signal with it.
-//! This is the flag that key sets and every long loop reads.
+//! The queue and API request a stop directly. CLI drafts handle Ctrl-C
+//! without taking over terminal input.
 //!
 //! Cancelling is always SAFE to do abruptly: nothing downstream of a stage
 //! commits until that stage finishes (latents land in a `.part` file, the
@@ -17,6 +15,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// looked ignored, which it will while a 20 s forward finishes -- exits on the
 /// spot.
 static ASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Install once for the CLI batch. The first interrupt asks workers to stop
+/// at a chunk boundary. A second interrupt exits even during a long forward.
+pub fn listen_for_interrupts() -> std::io::Result<()> {
+    // SAFETY: the handler only touches an atomic and uses async-signal-safe exit.
+    unsafe {
+        signal_hook::low_level::register(signal_hook::consts::SIGINT, || {
+            if request() > 1 {
+                signal_hook::low_level::exit(130);
+            }
+        })?;
+    }
+    Ok(())
+}
 
 /// Record an ask to stop and return how many there have now been.
 pub fn request() -> usize {
@@ -46,7 +58,37 @@ pub fn check() -> anyhow::Result<()> {
     if requested() {
         anyhow::bail!(Cancelled);
     }
+    // Whoever borrowed the GPU for something short has it until they are done
+    // -- unless that is this very thread, which would wait for itself.
+    if !MINE.get() {
+        drop(TURN.lock().unwrap_or_else(|e| e.into_inner()));
+    }
     Ok(())
+}
+
+/// The GPU's turn-taking. A draft holds the card for as long as its encode
+/// runs, and the bench may ask for one more model's tracks meanwhile -- a head
+/// pass, seconds against the encode's hour. The two never run side by side:
+/// the long loop waits at its next chunk boundary, which is the same place it
+/// can be stopped at, and goes on when the turn drops.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct Turn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        MINE.set(false);
+    }
+}
+
+pub fn borrow_gpu() -> Turn {
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    MINE.set(true);
+    Turn(turn)
 }
 
 /// Test-only: the ask counter is process-global, so a test that SETS it and a
@@ -85,6 +127,21 @@ mod tests {
     fn an_ordinary_failure_is_not_a_cancel() {
         let e = anyhow::anyhow!("ffmpeg exited 1").context("while transcoding");
         assert!(!is_cancel(&e), "{e:#}");
+    }
+
+    // The long loop's own check runs inside a head pass too, on the thread that
+    // borrowed the card: it must not wait for itself, and everybody else must.
+    #[test]
+    fn a_borrowed_gpu_holds_everyone_but_the_borrower() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let turn = borrow_gpu();
+        assert!(check().is_ok());
+        let other = std::thread::spawn(check);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!other.is_finished());
+        drop(turn);
+        assert!(other.join().unwrap().is_ok());
     }
 
     // The count is what separates "stop at the next chunk" from "stop NOW",

@@ -1,4 +1,4 @@
-# `cargo xtask dist` -> build both release variants and pack dist/ zips.
+# `cargo xtask dist` builds the host package in dist/. On Windows, --cuda adds a second zip.
 [alias]
 xtask = "run --release --package xtask --"
 

@@ -49,19 +49,24 @@ fn detect_cuts(preds: &[f32], fps: f64, t: &Transnet) -> Vec<f64> {
     cuts
 }
 
+/// Start the FFmpeg reader. It can fill its pipe while the caller loads
+/// TransNet. The pipe bounds the read-ahead, even on a long compilation.
+pub fn open(video: &Path, man: &Manifest, max_s: Option<f64>) -> Result<Decoder> {
+    let t = &man.transnet;
+    Decoder::open(video, t.input_w, t.input_h, man.grid_fps, max_s)
+}
+
 /// Decode the normalized video and find its cuts.
 pub fn find_cuts(
-    video: &Path,
+    mut dec: Decoder,
     sess: &mut Session,
     man: &Manifest,
     n_frames_hint: u64,
-    max_s: Option<f64>,
     pb: &ProgressBar,
 ) -> Result<Vec<f64>> {
     let t = &man.transnet;
     let (w, h) = (t.input_w, t.input_h);
     let fb = w * h * 3; // bytes per frame
-    let mut dec = Decoder::open(video, w, h, man.grid_fps, max_s)?;
 
     // decode every frame at 27x48 into one contiguous buffer (a compilation is
     // hours long, but 27x48x3 per frame is ~4 KB -- ~1.3 GB for a 6 h clip)

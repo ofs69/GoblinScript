@@ -6,8 +6,8 @@ its own edits. The server drafts a video once, keeps the per-row tracks in
 memory, and answers a styled action list in milliseconds for every change
 of a knob or a placed point. The decisions a person makes -- where a VR
 viewport points, which rect each shot is cropped to, and the styling knobs
--- are made on the goblins' own browser pages, which the server opens on
-your behalf or hands to you as a URL.
+-- are made in the app's own windows, which the server opens when it needs
+an answer or when you ask for one.
 
 **The API is unstable.** Routes, fields and units change whenever a better
 shape exists, without an alias or a version bump. The client that ships
@@ -52,11 +52,11 @@ status.
 |---|---|---|
 | `GET /health` | | the build, the models, the session count |
 | `GET /manifest?model=` | | one model's deploy constants, the default params, the preset ladders |
-| `POST /sessions` | `{video, vr?, crop_edit?, browser?, model?}` | the session, drafting |
+| `POST /sessions` | `{video, vr?, crop_edit?, model?}` | the session, drafting |
 | `GET /sessions/ID` | | the session's status |
 | `GET /sessions/ID/tracks?from_ms&to_ms` | | the per-row tracks on the video clock |
 | `POST /sessions/ID/style` | `{params..., pins?, from_ms?, to_ms?}` | the styled actions |
-| `POST /sessions/ID/workbench` | `{browser?}` | `{url, opened}` |
+| `POST /sessions/ID/workbench` | | `{opened}` |
 | `DELETE /sessions/ID` | | `{id, deleted: true}` |
 | `POST /quit` | | `{bye: true}` |
 
@@ -96,7 +96,7 @@ UI can write `normal (0.65)` next to a dropdown.
 ### `POST /sessions`
 
 ```json
-{"video": "C:/videos/clip.mp4", "vr": true, "crop_edit": false, "browser": false, "model": "v0.3.0"}
+{"video": "C:/videos/clip.mp4", "vr": true, "crop_edit": false, "model": "v0.3.0"}
 ```
 
 Opens the session for `video`, or joins the one already open for it, and
@@ -106,16 +106,13 @@ under `--cache` is what makes a restart of the same video seconds instead
 of minutes.
 
 - `vr` -- absent to detect (a video that looks like VR opens the aiming
-  page when nobody has answered for it yet); `true` to open the aiming
-  page whatever the detector thinks, and to aim again a video that has an
-  aim; `false` to draft the raw frames; or a sidecar object (the `cfg`
-  the aiming page's own `/api/state` returns) to apply as it is, no page.
-- `crop_edit` -- absent to open the crop page when the crop was just
+  window when nobody has answered for it yet); `true` to open it whatever the
+  detector thinks, and to aim again a video that has an aim; `false` to
+  draft the raw frames; or a sidecar object (the `vr` of an earlier
+  session's status) to apply as it is, with no window.
+- `crop_edit` -- absent to open the crop window when the crop was just
   probed (a cached plan opens nothing); `true` to open it always; `false`
   never. Irrelevant under `--no-autocrop`.
-- `browser` (default `true`) -- open a page in the default browser from
-  the server. `false` leaves that to the client, which reads the URL off
-  the status.
 - `model` -- the model this session drafts with, one of `/health`'s
   `models`; absent, the server's own. A name the bundle does not carry
   answers `400`. A session is keyed by the video alone, so a second client
@@ -132,14 +129,14 @@ video answers `400`.
   "id": "…", "video": "…", "model": "v0.5.1",
   "state": "working",
   "stage": {"key": "console.stage.encode", "pos": 1240, "len": 5400},
-  "page": null,
+  "waiting": null,
   "done": [{"key": "console.stage.normalize", "info": "done at 576p (12.3s, 8.1x realtime)"}, "…"],
   "error": null,
   "ready": null,
   "vr": null,
   "params": {"…": "…"}, "flags": "--dwells normal …",
   "style_rev": 0,
-  "workbench": null
+  "workbench": false
 }
 ```
 
@@ -152,10 +149,10 @@ video answers `400`.
   `console.stage.normalize`, `console.stage.exposure`, `console.stage.cuts`,
   `console.stage.autocrop`, `console.stage.cropedit` and
   `console.stage.encode`, and a client is free to name them as it likes.
-- `page` -- `{key, url}` while the stage in flight is a browser page the
-  goblins are waiting on (the VR aim or the crop check). The draft
-  continues when Done is pressed on that page. Open the URL yourself when
-  you passed `browser: false`.
+- `waiting` -- the key of the stage that waits for a person
+  (`console.stage.vr` or `console.stage.cropedit`), else `null`. Its window
+  is open on this machine, and the draft continues when the person is done
+  there.
 - `done` -- the stages that cleared since the last job began, with their
   summary lines.
 - `error` -- the failure's text once `state` is `failed`; `cancelled` for
@@ -164,7 +161,7 @@ video answers `400`.
   `rows`, `row_hz`, `row0_ms`, `dur_ms`, `t0_ms`, `cuts_ms`, `shot_edges`,
   `env_seed`, `conf_mean`, `crop`. Times are on the VIDEO clock, the source
   file's: `t0_ms` is where the drafted clip starts on it, non-zero only for
-  a VR draft whose aiming page trimmed a range, and `row0_ms` already
+  a VR draft that was trimmed to a range, and `row0_ms` already
   includes it. `cuts_ms` are the detected shot cuts. `crop` is the
   auto-crop plan as fractions of the frame per segment, or `null` when the
   whole frame was drafted.
@@ -174,7 +171,7 @@ video answers `400`.
   takes and as the command-line flags that reproduce it.
 - `style_rev` -- counts the changes the workbench applied. A client that
   caches styled lists re-asks when it moves.
-- `workbench` -- the workbench's URL while its page is up, else `null`.
+- `workbench` -- whether the workbench's window is open.
 
 A poll during a re-decode answers from the status without waiting.
 
@@ -269,28 +266,22 @@ reason.
 
 ### `POST /sessions/ID/workbench`
 
-```json
-{"browser": false}
-```
-
-Opens the workbench for a session whose draft is ready: the goblins'
-review page, with the video, the scripted motion as a simulator, and every
-styling knob, on its own port for as long as it is open. Answers
-`{"url": "http://127.0.0.1:PORT/", "opened": true}`; a second call while the
-page is up answers the same URL with `opened: false` (and opens the browser
-again unless `browser` is false). `409 not drafted yet` before the draft
-lands.
+Opens the workbench for a session whose draft is ready: the app's editor in
+a window of its own, with the video, the scripted motion as a simulator, and
+every styling knob. Answers `{"opened": true}`; a second call while it is
+open answers `{"opened": false}`. `409 not drafted yet` before the draft
+lands, `409 working` during a re-decode, and `503` where there is no display
+to open a window on.
 
 The knobs settled on the workbench ARE the session's style from then on.
 Every style call starts from them, the status carries them under `params`
 and `flags`, and `style_rev` moves on every change, which is a client's
-cue to re-ask for its styled lists. The page's Done button closes the
-workbench and clears `workbench` in the status; open it again whenever
-you like.
+cue to re-ask for its styled lists. Closing the window clears `workbench`
+in the status; open it again whenever you like.
 
 ### `DELETE /sessions/ID`
 
-Forgets the session. A job in flight is cancelled; a page waiting on a
+Forgets the session. A job in flight is cancelled; a window waiting on a
 person is closed. The cache stays, so the same video opens again in
 seconds. `404` for an unknown id.
 
@@ -298,34 +289,19 @@ seconds. `404` for an unknown id.
 
 Answers `{"bye": true}` and exits.
 
-## The pages
+## The windows
 
-Three browser pages belong to a session, and each has its own loopback
-server on its own port, with no token: the VR aim and the crop check
-before the encode, the workbench after it. A person uses them in a
-browser. A client can drive them too, through the endpoints the page
-itself uses, which is how the smoke test aims a clip without a person.
+Three windows belong to a session: the VR view and the crop check before the
+encode, the workbench after it. They open on the machine the server runs on,
+and only a person can answer them. A client that has to run unattended passes
+`"vr": false` or a sidecar, and `"crop_edit": false`.
 
-**The VR aim** (`page.key` = `console.stage.vr`): `GET /api/state` (the
-current clip's `cfg`, `src_w`, `src_h`, `duration_ms`), `POST /api/config`
-with any of `layout` (`sbs`, `tb`, `mono`), `projection` (`hequirect`,
-`fisheye`, `equirect`), `ih_fov`, `h_fov`, `v_fov`, `roll`, `out_w`,
-`out_h`, `range_ms` (`[t0, t1]` on the source clock, at least a second, or
-`null` for the whole video), `POST /api/aim` with `{"aim": {"yaw", "pitch"}}`,
-`POST /api/skip` (toggles "not VR after all"), `POST /api/done`. The
-sidecar the page saves is filed under the video's fingerprint in the
-cache, so a later session of the same video reuses it in silence.
-
-**The crop check** (`console.stage.cropedit`): `GET /api/state` (`segs`
-with each shot's `t_ms`, `rect`, `auto`, `hand`), `POST /api/rects` with
-`{"i": segment or -1 for all, "rect": [x, y, w, h] as fractions of the
-frame, or null for the probe's own}`, `POST /api/done`. A rect is kept
-inside the frame and no smaller than the zoom cap.
-
-**The workbench**: `GET /state` (the clip, its `params`, `defaults`,
-`styling` flag, `error`), `POST /params` with `{"clip": 0, ...styling
-fields...}`, `GET /script/0` (the funscript as styled), `GET /conf/0`,
-`GET /video/0`, `POST /done`.
+A sidecar has the fields `layout` (`sbs`, `tb`, `mono`), `projection`
+(`hequirect`, `fisheye`, `equirect`), `ih_fov`, `h_fov`, `v_fov`, `roll`,
+`out_w`, `out_h`, `range_ms` (`[t0, t1]` on the source clock, or `null` for
+the whole video) and `aim` (`{yaw, pitch}`). What a person sets in the window
+is filed under the video's fingerprint in the cache, so a later session of the
+same video reuses it in silence, and so is a crop.
 
 ## A session, start to finish
 
@@ -346,15 +322,15 @@ def call(method, path, body=None):
 
 sess = call("POST", "/sessions", {"video": "clip.mp4"})
 while (st := call("GET", f"/sessions/{sess['id']}"))["state"] not in ("ready", "failed"):
-    if st["page"]:
-        print("a page is waiting:", st["page"]["url"])   # opened in the browser by the server
+    if st["waiting"]:
+        print("waiting for a person:", st["waiting"])   # its window is open
     time.sleep(0.5)
 
 styled = call("POST", f"/sessions/{sess['id']}/style",
               {"pins": [[12000, 85], [12400, 15]], "from_ms": 10000, "to_ms": 20000})
 print(styled["n"], "actions between 10 and 20 s")
 
-wb = call("POST", f"/sessions/{sess['id']}/workbench")   # the review page opens; tune there
+call("POST", f"/sessions/{sess['id']}/workbench")   # the editor opens; tune there
 call("POST", "/quit")
 ```
 

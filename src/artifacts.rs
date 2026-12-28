@@ -1,6 +1,6 @@
 //! Artifact rarity events of the WRITTEN action list — the port of
 //! jepa_infer's `artifact_events`, reading the SAME `artifact_prior.json`
-//! (include_str!'d at build time, like projector.js). The training tree holds
+//! (embedded at build time). The training tree holds
 //! the fit that produced it and keeps a byte-identical copy, checked by its
 //! `grid_check.py`, so the two sides cannot drift. An artifact is a
 //! non-sensical action SEQUENCE — one that almost never occurs in the
@@ -10,8 +10,8 @@
 //! and action-domain: it scores the artifact layer on any clip.
 //!
 //! An INSTRUMENT, never a gate: the spans are stamped into the written
-//! funscript's `metadata.artifacts` (the review page draws them as a
-//! band) and the rate prints next to the authors' own anchor rate.
+//! funscript's `metadata.artifacts` and the rate prints next to the
+//! authors' own anchor rate.
 //! Nothing is filtered or replaced.
 
 use std::sync::OnceLock;

@@ -1,0 +1,7 @@
+# GPUI follows the newest stable compiler and says so only by failing to build
+# on an older one. This is the version its own repository builds with; rustup
+# fetches it beside whatever is installed and leaves the default alone.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

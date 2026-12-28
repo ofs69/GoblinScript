@@ -9,10 +9,24 @@
 //! The soundtrack is enumerated rather than listed: every `.mid` in `music/`
 //! becomes an entry in a generated `include_bytes!` table, so adding a track is
 //! dropping a file in a folder and nothing else. `rerun-if-changed` on the
-//! directory means cargo notices the new file on the next build.
+//! directory means cargo notices the new file on the next build. What a track is
+//! called and who made it comes from `soundtrack.tsv`, by the file's content, so a
+//! renamed file keeps its title and another one never gets it.
 use std::fmt::Write as _;
 
+#[cfg(feature = "ui-lab")]
+#[path = "ui_lab/identity.rs"]
+mod identity;
+
 fn main() {
+    #[cfg(feature = "ui-lab")]
+    {
+        for dir in ["src", "languages", "assets/font", "ui_lab", "Cargo.toml", "Cargo.lock"] {
+            println!("cargo:rerun-if-changed={dir}");
+        }
+        let revision = identity::fingerprint().expect("UI lab source fingerprint");
+        println!("cargo:rustc-env=UI_LAB_SOURCE={revision}");
+    }
     #[cfg(windows)]
     {
         let ico = "assets/goblin.ico";
@@ -89,6 +103,12 @@ fn packs() {
 /// Vista-era program, and Windows starts lying to it about the version it is
 /// running on and scaling its window itself. The four GUIDs are Windows 7, 8,
 /// 8.1 and 10/11, which is every Windows this ships to.
+///
+/// The rest is for the window. It scales its own drawing on every monitor it is
+/// dragged to, so Windows must not; the system's dialogs come in their current
+/// form; and `detached` keeps a console from flashing up behind it when the exe
+/// is double-clicked (Windows 11 24H2 and later -- before that `proc.rs` closes
+/// the one that opens).
 #[cfg(windows)]
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -110,16 +130,41 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>
     </windowsSettings>
   </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df"/>
+    </dependentAssembly>
+  </dependency>
 </assembly>
 "#;
 
+/// FNV-1a, which needs no crate: it tells files apart, and nobody attacks it.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
 /// Write `$OUT_DIR/soundtrack.rs`: a `SCORES` table of (name, bytes) for every
-/// `.mid` in `music/`, sorted by filename so the build is reproducible and the
+/// `.mid` in `music/`, and in `CREDITS` the title and artist of each, sorted by filename so the build is reproducible and the
 /// playlist order is the one visible in the folder.
 fn soundtrack() {
     println!("cargo:rerun-if-changed=music");
+    println!("cargo:rerun-if-changed=soundtrack.tsv");
+    let table = std::fs::read_to_string("soundtrack.tsv").expect("read soundtrack.tsv");
+    let credits: std::collections::HashMap<u64, (&str, &str)> = table
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let mut c = l.split('\t');
+            let mut next = || c.next().unwrap_or_else(|| panic!("soundtrack.tsv: three columns in {l:?}"));
+            let print = u64::from_str_radix(next(), 16).expect("soundtrack.tsv: a hash in the first column");
+            (print, (next(), next()))
+        })
+        .collect();
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("music")
         .map(|rd| {
             rd.flatten()
@@ -147,6 +192,12 @@ fn soundtrack() {
         let abs = abs.to_string_lossy().replace('\\', "/");
         let abs = abs.strip_prefix("//?/").unwrap_or(&abs);
         let _ = writeln!(out, "    ({stem:?}, include_bytes!({abs:?})),");
+    }
+    out.push_str("];\n");
+    out.push_str("pub static CREDITS: &[Option<(&str, &str)>] = &[\n");
+    for p in &files {
+        let known = std::fs::read(p).ok().and_then(|b| credits.get(&fnv(&b)));
+        let _ = writeln!(out, "    {known:?},");
     }
     out.push_str("];\n");
 

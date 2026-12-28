@@ -77,7 +77,7 @@ jobs:
 
       - name: Linux build packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
 
       - name: Cache cargo
         uses: actions/cache@v4

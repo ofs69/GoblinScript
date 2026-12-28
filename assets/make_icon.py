@@ -7,8 +7,7 @@ The ASCII mascot (`theme.rs`), drawn in pixels -- the same goblin, stood there:
       |___|        body
        / \\         legs
 
-Same figure as the review page's logo and favicon (`review.html`), same
-palette. Reproducible -- re-run to regenerate the .ico.
+Run from the training repository to regenerate the icon.
 
     venv\\Scripts\\python.exe goblinscript/assets/make_icon.py
 """

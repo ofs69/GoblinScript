@@ -1,8 +1,9 @@
 [package]
 name = "goblinscript"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "Video in, funscript out. Made by real goblins: frozen V-JEPA 2.1 perception + the trained head, as one CLI."
+rust-version = "1.100"
+description = "Video in, funscript out. Made by real goblins: frozen V-JEPA 2.1 perception + the trained head, in a native desktop app and CLI."
 license = "MIT"
 repository = "https://github.com/ofs69/GoblinScript"
 # An application, not a library: there is nothing here for another crate to
@@ -13,6 +14,10 @@ publish = false
 
 [workspace]
 members = ["xtask"]
+exclude = ["vendor"]
+
+[build-dependencies]
+sha2 = { version = "0.11", optional = true }
 
 # Windows-only: bakes the goblin app icon into the exe (build.rs). Kept out of
 # the default deps so a non-Windows or resource-compiler-less build is unaffected.
@@ -20,6 +25,8 @@ members = ["xtask"]
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+# the window's own backend, without the manifest its defaults would embed
+gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
 # Two Win32 surfaces, both Windows-only by construction, which is why they sit
 # under a target-specific dependency rather than in the main table:
 # `Win32_Media_Audio` is the multimedia MIDI-out API (winmm) the soundtrack
@@ -33,6 +40,12 @@ windows = { version = "0.62.2", features = [
     # `GetUserDefaultLocaleName`: which language to open in before anyone has
     # chosen one, so an installed translation is found without being asked for.
     "Win32_Globalization",
+    # Job objects: yt-dlp runs as two processes and starts ffmpeg besides, and
+    # a download that is cancelled has to stop all of them.
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
 
 # DirectML is a Windows EP and exists in no other platform's prebuilt runtime,
@@ -48,7 +61,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.17"
 console = "0.15"
-ratatui = "0.29"
+signal-hook = { version = "0.3", default-features = false }
 # No ndarray here on purpose: tensors go in and out of ort as (shape, &[T]),
 # which keeps us off ort's own ndarray version and out of dependency conflicts.
 # The default feature set with rustls in place of the platform TLS: the
@@ -61,14 +74,34 @@ ort = { version = "2.0.0-rc.13", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3 = "1"
-# The review page's HTTP server: synchronous, loopback-only, a few requests a
+sha2 = { version = "0.11", optional = true }
+# The API server's HTTP: synchronous, loopback-only, a few requests a
 # second -- an async stack would be pure weight here.
 tiny_http = "0.12"
-# The startup chime. Decoders off (default-features = false): we synthesize raw
+# The chimes. Decoders off (default-features = false): we synthesize raw
 # samples and hand them to a SamplesBuffer, so no mp3/flac/vorbis/wav pulled in.
 rodio = { version = "0.20", default-features = false }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 midly = { version = "0.5.3", default-features = false, features = ["std"] }
+# The window. GPUI draws straight on the platform's own graphics API (DirectX on
+# Windows, Vulkan on Linux through Wayland or X11): no browser and no webview
+# anywhere under it. The half that talks to the platform is named per target
+# below, rather than through `gpui_platform`: that one embeds a Windows manifest
+# of its own, build.rs embeds ours, and two manifests do not link.
+gpui = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
+# the frame type GPUI takes a picture in; no codecs, ffmpeg does all of that
+image = { version = "0.25", default-features = false }
+gpui_renderer_wgpu = { version = "0.3.0", optional = true, features = ["test-support"] }
+
+# Its display servers are opt-in; a Linux build carries both, because which one a
+# desktop runs is the user's choice and not the build's.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform_linux = { version = "0.3.0", features = ["wayland", "x11"] }
+
+# How much is left on a disk, which Windows is asked through its own API above.
+[target.'cfg(not(windows))'.dependencies.rustix]
+version = "1"
+features = ["fs", "process"]
 
 # The GPU floor on every other platform. DirectML is Windows-only, and the
 # encoder's packed attention has no CPU kernel, so a Linux build needs a GPU
@@ -81,6 +114,8 @@ midly = { version = "0.5.3", default-features = false, features = ["std"] }
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["cuda"] }
 
 [features]
+# Internal interaction runner and review window. No inference or user state.
+ui-lab = ["gpui/test-support", "gpui_platform_windows/test-support", "dep:gpui_renderer_wgpu", "image/png", "dep:sha2"]
 # The release build bakes the ONNX bundle into the exe; a dev build reads it
 # from --bundle, so the crate compiles before export_bundle.py has ever run.
 embed = []
@@ -93,6 +128,14 @@ embed = []
 # Runtime looks for them. A Linux build has CUDA already, from the dependency
 # table above, and passing this feature there changes nothing.
 cuda = ["ort/cuda"]
+
+# ort-sys rc.13 exactly as published, but for the one function that puts
+# DirectML.dll beside the exe: it counts folders up from its build output, and
+# cargo 1.100 (which GPUI needs) lays that out one level deeper. Fixed upstream
+# in later releases, which also bring a different ONNX Runtime -- so this goes
+# when the runtime is next moved on purpose, not before.
+[patch.crates-io]
+ort-sys = { path = "vendor/ort-sys" }
 
 [profile.release]
 opt-level = 3

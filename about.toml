@@ -28,9 +28,9 @@ accepted = [
     "MPL-2.0",
 ]
 
-# Only the Windows target ships, so only its dependency graph matters -- this
-# keeps unix-only transitive crates (and their licenses) out of the notices.
-targets = ["x86_64-pc-windows-msvc"]
+# The two targets that ship. One notices file goes into every zip, so it covers
+# the crates of both.
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 
 # Build- and dev-only tooling never lands in the shipped binary, so it is not a
 # third-party notice for users (e.g. the winresource build-dep that only bakes

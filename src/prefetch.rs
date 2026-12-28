@@ -9,7 +9,7 @@
 //! ~13 s per minute of video to ~3.4 s (see `export_bundle.fuse_attention`),
 //! while the transcode stayed at 3-6 s: the CPU stage is now the *larger* half
 //! of a draft. Overlapping the two is free wall clock, and an overnight batch
-//! -- what the picker exists for -- is where it pays.
+//! is where it pays.
 //!
 //! One video ahead, never more. The gain is already collected at one (the next
 //! transcode has a whole draft to hide behind) and each one in flight is
@@ -28,12 +28,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::bundle::Transcode;
+use crate::bundle::Manifest;
 use crate::cache::Cache;
 
-/// Progress is published as permille so the waiting bar has something finer
-/// than percent to draw.
-const SCALE: f64 = 1000.0;
+/// Shared by both normalization paths so even a long video advances
+/// between samples of the live speed.
+pub const SCALE: u64 = 1_000_000;
 
 pub struct Job {
     progress: Arc<AtomicU64>,
@@ -41,7 +41,7 @@ pub struct Job {
 }
 
 impl Job {
-    /// Wait for the head start to finish, reporting its progress in permille.
+    /// Wait for the head start to finish, reporting its progress in units of SCALE.
     ///
     /// Returns the time spent WAITING HERE -- not the transcode's own run time,
     /// which mostly happened while the previous video was on the GPU and is
@@ -54,7 +54,7 @@ impl Job {
             std::thread::sleep(Duration::from_millis(50));
         }
         let waited = t.elapsed();
-        on_progress(SCALE as u64);
+        on_progress(SCALE);
         // The thread's own Result: a cancel stays a cancel, a failure stays a
         // failure. Both are the caller's to report, under this video's name.
         self.handle
@@ -92,7 +92,7 @@ impl Prefetch {
         &self,
         video: &Path,
         cache_root: &Path,
-        spec: &Transcode,
+        man: &Manifest,
         vr: Option<&crate::vr::Config>,
     ) {
         if !self.enabled || crate::cancel::requested() {
@@ -106,18 +106,20 @@ impl Prefetch {
             Ok(c) => c,
             Err(_) => return,
         };
-        // the caller derived the spec's height for THIS source (norm_height)
-        let norm = cache.norm_video(spec);
+        let Ok(src) = crate::ffmpeg::Source::probe(video) else { return };
+        let mut spec = man.transcode.clone();
+        spec.height = crate::norm_height(&src, man);
+        let norm = cache.norm_video(&spec);
         if norm.exists() {
             return;
         }
         let progress = Arc::new(AtomicU64::new(0));
 
-        let (v, s, p) = (video.to_path_buf(), spec.clone(), progress.clone());
+        let p = progress.clone();
         let vr = vr.cloned();
         let hw = self.hw;
         let handle = std::thread::spawn(move || -> Result<()> {
-            let dur = crate::ffmpeg::duration_ms(&v)?;
+            let dur = src.duration_ms;
             // the head start must measure the same timeline the main loop will
             // wait on -- for a trimmed VR source that is the range, not the file
             let total = match &vr {
@@ -127,8 +129,8 @@ impl Prefetch {
                 }
                 None => dur,
             };
-            crate::ffmpeg::transcode(&v, &norm, &s, total, vr.as_ref(), hw, |f| {
-                p.store((f * SCALE) as u64, Ordering::Relaxed);
+            crate::ffmpeg::transcode(&src, &norm, &spec, total, vr.as_ref(), hw, |f| {
+                p.store((f * SCALE as f64) as u64, Ordering::Relaxed);
             })
         });
         *slot = Some((
@@ -168,7 +170,7 @@ impl Prefetch {
         let p = progress.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(ms));
-            p.store(SCALE as u64, Ordering::Relaxed);
+            p.store(SCALE, Ordering::Relaxed);
             Ok(())
         });
         *slot = Some((
@@ -242,9 +244,9 @@ mod tests {
     #[test]
     fn disabled_never_starts_anything() {
         let pf = Prefetch::new(false, crate::ffmpeg::HwAccel::Off);
-        pf.start(Path::new("b.mp4"), Path::new("."), &Transcode {
-            height: 480, fps: 30.0, crf: 23, preset: "medium".into(),
-        }, None);
+        let file = crate::bundle::BundleFile::parse(include_bytes!("../tests/fixtures/manifest.json")).unwrap();
+        let man = file.resolve(&file.default).unwrap();
+        pf.start(Path::new("b.mp4"), Path::new("."), &man, None);
         assert!(pf.claim(Path::new("b.mp4")).is_none());
     }
 }

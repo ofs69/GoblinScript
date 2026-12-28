@@ -6,7 +6,7 @@
 //! extractor politics, and a tool the user installed is a tool the user can fix.
 //!
 //! A download lands in the directory the user is working in: the folder the
-//! picker is browsing, or the shell's working directory from a command line. The
+//! window shows, or the shell's working directory from a command line. The
 //! script then lands beside it by the ordinary rule, which is the whole reason
 //! this is not a cache: a funscript is useless without the video it was timed
 //! against, so a download is a document the user keeps, not scratch we clean up.
@@ -24,8 +24,7 @@ const OUT_TEMPLATE: &str = "%(title)s [%(id)s].%(ext)s";
 
 /// Best video + best audio, remuxed (not re-encoded) into mp4, falling back to
 /// the best single stream. One container for every source keeps the prediction
-/// above exact, and mp4 is also what the review page can stream straight from
-/// the original instead of the normalized working copy.
+/// above exact, and mp4 is what every player opens.
 const FORMAT: &[&str] = &["-f", "bv*+ba/b", "--merge-output-format", "mp4"];
 
 /// Every yt-dlp launch starts here, because every one of them has to agree with
@@ -42,7 +41,7 @@ const FORMAT: &[&str] = &["-f", "bv*+ba/b", "--merge-output-format", "mp4"];
 /// handle is written through the wide API either way, so the bar the user
 /// watches during a blocking fetch is unaffected.
 fn yt_dlp() -> Command {
-    let mut c = Command::new("yt-dlp");
+    let mut c = crate::proc::command("yt-dlp");
     c.env("PYTHONIOENCODING", "utf-8");
     c
 }
@@ -60,10 +59,23 @@ pub const INSTALL_HINT: &str = "yt-dlp is not on PATH -- the goblins fetch links
                                 not install it for you. Get it with:\n  winget install --id \
                                 yt-dlp.yt-dlp\nthen open a new terminal and try again";
 
+/// yt-dlp is not on PATH. An error of its own, because the window keeps the link
+/// for whoever goes and installs it.
+#[derive(Debug)]
+pub struct NoTool;
+
+impl std::fmt::Display for NoTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(INSTALL_HINT)
+    }
+}
+
+impl std::error::Error for NoTool {}
+
 /// The probe, run ONCE and remembered: `None` when yt-dlp is not on PATH, else
-/// the version it named -- empty if it ran but printed nothing readable. Asked
-/// while drawing (the picker offers the paste key only when the tool is there),
-/// and a process launch per frame is not a thing to do while drawing.
+/// the version it named -- empty if it ran but printed nothing readable. It
+/// starts a process and takes about a second, so never on the window's own
+/// thread.
 fn probe() -> Option<&'static str> {
     static FOUND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     FOUND
@@ -79,8 +91,7 @@ fn probe() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Is yt-dlp on PATH? Without it the whole feature is simply not offered -- the
-/// picker shows no paste key and the startup report says links are off.
+/// Is yt-dlp on PATH? The startup report says that links are off without it.
 pub fn available() -> bool {
     probe().is_some()
 }
@@ -96,7 +107,7 @@ pub fn version() -> Option<&'static str> {
 /// the user named a link outright and silence would be wrong.
 pub fn have_tool() -> Result<()> {
     if !available() {
-        bail!("{INSTALL_HINT}");
+        bail!(NoTool);
     }
     Ok(())
 }
@@ -109,15 +120,23 @@ pub fn have_tool() -> Result<()> {
 /// as to the download itself -- a format or template choice has to reach both
 /// calls or the prediction stops describing what the download will write.
 pub fn target(url: &str, dir: &Path, extra: &[String]) -> Result<PathBuf> {
-    let out = yt_dlp()
-        .args(["--simulate", "--no-playlist", "--print", "filename", "-o", OUT_TEMPLATE])
+    landing(dir, asking(url, dir, extra).output().context("yt-dlp failed to run")?)
+}
+
+/// The question [`target`] asks.
+fn asking(url: &str, dir: &Path, extra: &[String]) -> Command {
+    let mut c = yt_dlp();
+    c.args(["--simulate", "--no-playlist", "--print", "filename", "-o", OUT_TEMPLATE])
         .args(FORMAT)
         .arg("-P")
         .arg(dir)
         .args(extra)
-        .arg(url)
-        .output()
-        .context("yt-dlp failed to run")?;
+        .arg(url);
+    c
+}
+
+/// The answer to it, as a path in `dir`.
+fn landing(dir: &Path, out: std::process::Output) -> Result<PathBuf> {
     if !out.status.success() {
         bail!(
             "yt-dlp could not read that link: {}",
@@ -138,9 +157,8 @@ pub fn target(url: &str, dir: &Path, extra: &[String]) -> Result<PathBuf> {
 #[derive(Clone, Default)]
 pub struct Progress {
     pub pct: f64,
-    /// Total size and ETA as yt-dlp formats them -- passed through as strings
-    /// because they are for a human to read, not for us to compute with.
-    pub size: String,
+    /// As yt-dlp formats it -- passed through as a string because it is for a
+    /// human to read, not for us to compute with.
     pub eta: String,
 }
 
@@ -153,33 +171,97 @@ enum Msg {
 }
 
 /// A running download, as seen from a surface with its own event loop. Every
-/// blocking part -- resolving the name, spawning, reading progress -- happens on
-/// the worker thread, because the picker asks for this from inside a 120 ms draw
-/// loop and a UI that freezes for a network round trip is a broken UI.
+/// blocking part -- looking for the tool, making the folder, resolving the name,
+/// spawning, reading progress -- happens on the worker thread, because the window
+/// asks for this while it draws, and a UI that freezes for a network round trip
+/// is a broken UI.
 pub struct Job {
+    /// Held so that a download the lab leaves running does not look dead.
+    #[cfg(feature = "ui-lab")]
+    _lab: Option<std::sync::mpsc::Sender<Msg>>,
     rx: std::sync::mpsc::Receiver<Msg>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reins: std::sync::Arc<Reins>,
     dest: Option<PathBuf>,
+}
+
+/// What a download is stopped by, from any thread and at any moment: while
+/// yt-dlp looks the link up, between two lines of progress, and during a merge
+/// that says nothing at all.
+#[derive(Default)]
+struct Reins {
+    stop: std::sync::atomic::AtomicBool,
+    /// What runs right now.
+    on: std::sync::Mutex<Option<crate::proc::Family>>,
+}
+
+impl Reins {
+    fn pull(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(f) = &*self.on.lock().unwrap() {
+            f.kill();
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!(crate::cancel::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Run a tool to its end, handing on each line it writes. What it says went
+    /// wrong is read alongside: a pipe that nobody empties fills up, and the
+    /// tool would wait on it forever.
+    fn run(&self, mut c: Command, mut line: impl FnMut(&str)) -> Result<std::process::Output> {
+        self.check()?;
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, family) = crate::proc::Family::spawn(c)?;
+        *self.on.lock().unwrap() = Some(family);
+        // it may have been stopped while nothing was there to stop
+        if self.check().is_err() {
+            self.pull();
+        }
+        let mut err = child.stderr.take().expect("piped");
+        let err = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut all);
+            all
+        });
+        let mut from = BufReader::new(child.stdout.take().expect("piped"));
+        let (mut stdout, mut one) = (Vec::new(), Vec::new());
+        while matches!(from.read_until(b'\n', &mut one), Ok(n) if n > 0) {
+            line(&String::from_utf8_lossy(&one));
+            stdout.append(&mut one);
+        }
+        let status = child.wait();
+        // its number is free for another process from here on
+        self.on.lock().unwrap().take();
+        let stderr = err.join().unwrap_or_default();
+        self.check()?;
+        Ok(std::process::Output { status: status.context("yt-dlp vanished")?, stdout, stderr })
+    }
 }
 
 /// Progress lines are asked for in this shape -- one per line (`--newline`), so
 /// a reader can take them a line at a time instead of parsing carriage returns.
-const PROGRESS_TEMPLATE: &str = "GS %(progress._percent_str)s|%(progress._total_bytes_str)s|%(progress._eta_str)s";
+const PROGRESS_TEMPLATE: &str = "GS %(progress._percent_str)s|%(progress._eta_str)s";
 
 /// Begin fetching `url` into `dir`, without blocking the caller. A link already
 /// on disk finishes on the first pump rather than through a second code path.
-pub fn start(url: &str, dir: &Path, extra: &[String]) -> Result<Job> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("cannot write downloads to {}", dir.display()))?;
+pub fn start(url: &str, dir: &Path, extra: &[String]) -> Job {
     let (tx, rx) = std::sync::mpsc::channel();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (url_s, dir_s, stop_w) = (url.to_string(), dir.to_path_buf(), std::sync::Arc::clone(&stop));
+    let reins = std::sync::Arc::new(Reins::default());
+    let (url_s, dir_s, reins_w) = (url.to_string(), dir.to_path_buf(), std::sync::Arc::clone(&reins));
     let extra_w = extra.to_vec();
     std::thread::spawn(move || {
-        let done = work(&url_s, &dir_s, &extra_w, &tx, &stop_w);
+        let done = work(&url_s, &dir_s, &extra_w, &tx, &reins_w);
         let _ = tx.send(Msg::Done(done));
     });
-    Ok(Job { rx, stop, dest: None })
+    Job {
+        #[cfg(feature = "ui-lab")]
+        _lab: None,
+        rx, reins, dest: None
+    }
 }
 
 /// The worker: resolve the name, then run the download and relay its progress.
@@ -189,53 +271,38 @@ fn work(
     dir: &Path,
     extra: &[String],
     tx: &std::sync::mpsc::Sender<Msg>,
-    stop: &std::sync::atomic::AtomicBool,
+    reins: &Reins,
 ) -> Result<PathBuf> {
-    use std::sync::atomic::Ordering;
+    have_tool()?;
+    reins.check()?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("cannot write downloads to {}", dir.display()))?;
     let started = std::time::SystemTime::now();
-    let dest = target(url, dir, extra)?;
+    let dest = landing(dir, reins.run(asking(url, dir, extra), |_| ()).context("yt-dlp failed to run")?)?;
     let _ = tx.send(Msg::Dest(dest.clone()));
     // Fetched before and still here: yt-dlp would say so itself, but answering
     // from disk costs nothing and keeps a re-paste instant.
     if dest.exists() {
         return Ok(dest);
     }
-    let mut child = yt_dlp()
-        .args(["--no-playlist", "--newline", "--progress", "--progress-template", PROGRESS_TEMPLATE])
+    let mut c = yt_dlp();
+    c.args(["--no-playlist", "--newline", "--progress", "--progress-template", PROGRESS_TEMPLATE])
         .args(["-o", OUT_TEMPLATE])
         .args(FORMAT)
         .arg("-P")
         .arg(dir)
         // last, so a user argument beats ours wherever yt-dlp takes the last word
         .args(extra)
-        .arg(url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("yt-dlp failed to start")?;
-    if let Some(out) = child.stdout.take() {
-        let mut r = BufReader::new(out);
-        let mut line = String::new();
-        // A cancel is noticed between lines. With --newline yt-dlp reports every
-        // chunk, so that is a fraction of a second in practice.
-        while matches!(r.read_line(&mut line), Ok(n) if n > 0) {
-            if stop.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("cancelled");
-            }
-            if let Some(p) = parse_progress(&line) {
+        .arg(url);
+    let out = reins
+        .run(c, |line| {
+            if let Some(p) = parse_progress(line) {
                 let _ = tx.send(Msg::Progress(p));
             }
-            line.clear();
-        }
-    }
-    let status = child.wait().context("yt-dlp vanished mid-download")?;
-    if !status.success() {
-        let mut why = String::new();
-        if let Some(err) = child.stderr.as_mut() {
-            let _ = std::io::Read::read_to_string(err, &mut why);
-        }
+        })
+        .context("yt-dlp failed to run")?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
         match why.lines().rev().find(|l| !l.trim().is_empty()) {
             Some(last) => bail!("yt-dlp failed: {last}"),
             None => bail!("yt-dlp failed"),
@@ -246,6 +313,21 @@ fn work(
 }
 
 impl Job {
+    #[cfg(feature = "ui-lab")]
+    pub(crate) fn lab(dir: PathBuf) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let to = dir.join("sample-01.mp4");
+        tx.send(Msg::Dest(to.clone())).unwrap();
+        tx.send(Msg::Progress(Progress { pct: 42., eta: "00:07".into() })).unwrap();
+        if crate::gui::lab::has("offline") {
+            tx.send(Msg::Done(Err(anyhow::anyhow!("Synthetic offline source")))).unwrap();
+        } else if crate::gui::lab::has("notool") {
+            tx.send(Msg::Done(Err(NoTool.into()))).unwrap();
+        } else if crate::gui::lab::has("downloaded") {
+            tx.send(Msg::Done(Ok(to))).unwrap();
+        }
+        Job { rx, reins: Default::default(), dest: None, _lab: Some(tx) }
+    }
     /// Where the video is going, once yt-dlp has said. `None` until then.
     pub fn dest(&self) -> Option<&Path> {
         self.dest.as_deref()
@@ -271,10 +353,13 @@ impl Job {
         }
     }
 
-    /// Ask the download to stop. The part-file stays where it is, and pasting the
-    /// same link again resumes from it.
-    pub fn cancel(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A download nobody watches any more is stopped. The part-file stays where it
+/// is, and pasting the same link again resumes from it.
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.reins.pull();
     }
 }
 
@@ -348,7 +433,7 @@ fn settled(dest: &Path, since: std::time::SystemTime) -> PathBuf {
     newest.map(|(_, p)| p).unwrap_or_else(|| dest.to_path_buf())
 }
 
-/// `GS  42.3%|  1.20GiB|00:31` -> a `Progress`. Anything else is yt-dlp talking
+/// `GS  42.3%|00:31` -> a `Progress`. Anything else is yt-dlp talking
 /// about something other than progress, and is not our business.
 fn parse_progress(line: &str) -> Option<Progress> {
     let rest = line.trim().strip_prefix("GS ")?;
@@ -356,7 +441,6 @@ fn parse_progress(line: &str) -> Option<Progress> {
     let pct = f.next()?.trim().trim_end_matches('%').parse::<f64>().ok()?;
     Some(Progress {
         pct,
-        size: f.next().unwrap_or("").trim().to_string(),
         eta: f.next().unwrap_or("").trim().to_string(),
     })
 }
@@ -375,15 +459,108 @@ mod tests {
         assert!(!is_url("ftp://example.com/x.mp4"));
     }
 
+    /// A command line for the shell of this system.
+    fn shell(windows: &str, unix: &str) -> Command {
+        let (sh, flag, line) = if cfg!(windows) { ("cmd", "/c", windows) } else { ("sh", "-c", unix) };
+        let mut c = Command::new(sh);
+        c.args([flag, line]);
+        c
+    }
+
+    /// What the tool started is stopped with it, although it says nothing and
+    /// still holds the pipe that is read here.
+    #[test]
+    fn a_cancelled_download_stops_all_of_its_processes_at_once() {
+        let reins = std::sync::Arc::new(Reins::default());
+        let puller = reins.clone();
+        let (began, started) = (std::time::Instant::now(), std::sync::mpsc::channel());
+        let t = std::thread::spawn(move || {
+            started.1.recv().unwrap();
+            puller.pull();
+        });
+        let c = shell("echo up& ping -n 30 127.0.0.1 >&2", "echo up; sleep 30; echo late");
+        let e = reins.run(c, |l| started.0.send(assert_eq!(l.trim(), "up")).unwrap()).unwrap_err();
+        assert!(crate::cancel::is_cancel(&e), "{e:#}");
+        assert!(began.elapsed() < std::time::Duration::from_secs(10), "it waited for a process that was left");
+        t.join().unwrap();
+        // and nothing more is started for it
+        assert!(reins.run(shell("echo up", "echo up"), |_| panic!("it ran")).is_err());
+    }
+
+    /// The real yt-dlp, on a video that this test hands out slowly: letting go of
+    /// the download hangs up on whoever serves it.
+    #[test]
+    #[ignore = "needs yt-dlp on PATH: cargo test -- --ignored the_real_tool"]
+    fn the_real_tool_hangs_up_when_it_is_cancelled() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.mp4", server.local_addr().unwrap());
+        let (hung_up, gone) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in server.incoming().flatten() {
+                let hung_up = hung_up.clone();
+                std::thread::spawn(move || {
+                    let (mut s, mut asked) = (s, [0u8; 4096]);
+                    let n = s.read(&mut asked).unwrap_or(0);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 40000000\r\nConnection: close\r\n\r\n");
+                    if asked[..n].starts_with(b"HEAD") {
+                        return;
+                    }
+                    let mut sent = 0;
+                    while sent < 40_000_000 && s.write_all(&[7u8; 40_000]).is_ok() {
+                        sent += 40_000;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = hung_up.send(sent);
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("gs_dl_real_{}", std::process::id()));
+        let mut job = start(&url, &dir, &[]);
+        let (began, mut far) = (Instant::now(), 0.0);
+        while far < 3.0 {
+            assert!(began.elapsed() < Duration::from_secs(40), "nothing came");
+            if let Some(r) = job.pump(&mut |p| far = p.pct) {
+                panic!("it ended by itself: {r:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // the look before the download hung up as well
+        while gone.try_recv().is_ok() {}
+        let t = Instant::now();
+        drop(job);
+        assert!(t.elapsed() < Duration::from_millis(100), "the window would have waited");
+        let sent = gone.recv_timeout(Duration::from_secs(5)).expect("it went on downloading");
+        assert!(sent < 40_000_000);
+        std::thread::sleep(Duration::from_millis(300));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.iter().any(|n| n.to_string_lossy().ends_with(".part")), "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// More complaints than a pipe holds do not bring a download to a halt.
+    #[test]
+    fn a_tool_that_complains_a_lot_still_finishes() {
+        let line = "x".repeat(200);
+        let c = shell(
+            &format!("(for /L %i in (1,1,1500) do @echo {line}) 1>&2 & echo done"),
+            &format!("i=0; while [ $i -lt 1500 ]; do echo {line} >&2; i=$((i+1)); done; echo done"),
+        );
+        let mut said = String::new();
+        let out = Reins::default().run(c, |l| said.push_str(l.trim())).unwrap();
+        assert!(out.status.success() && said == "done");
+        assert!(out.stderr.len() >= 300_000, "{}", out.stderr.len());
+    }
+
     #[test]
     fn progress_lines_parse_and_others_are_ignored() {
-        let p = parse_progress("GS  42.3%|  1.20GiB|00:31\n").expect("a progress line");
+        let p = parse_progress("GS  42.3%|00:31\n").expect("a progress line");
         assert!((p.pct - 42.3).abs() < 1e-9);
-        assert_eq!(p.size, "1.20GiB");
         assert_eq!(p.eta, "00:31");
         // yt-dlp's own chatter, and a half-written line, are not progress
         assert!(parse_progress("[youtube] Extracting URL: https://...").is_none());
-        assert!(parse_progress("GS NA|NA|NA").is_none());
+        assert!(parse_progress("GS NA|NA").is_none());
         assert!(parse_progress("").is_none());
     }
 

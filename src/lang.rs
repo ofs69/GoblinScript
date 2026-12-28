@@ -5,7 +5,7 @@
 //! Every catalog is one flat JSON map of key -> string. Flat because a
 //! translator should never have to understand a structure to work: open the
 //! file, replace the right-hand sides, save. `language.name` is the one key
-//! that names the file's own language, and it is what the picker's menu shows.
+//! that names the file's own language, and it is what the settings show.
 //!
 //! **English is also EMBEDDED.** A key missing from a catalog -- a translation
 //! that predates a new screen, a file half-finished, a typo in a key --
@@ -15,10 +15,8 @@
 //! same text.
 //!
 //! Lookups return `&'static str` and cost an index plus a hash. Catalogs are
-//! parsed once and leaked, and the active one is an `AtomicUsize` -- the same
-//! shape as the palette in `theme`, and for the same reason: every surface
-//! reads it, and a keypress has to change all of them on the next frame with
-//! nothing threaded through call stacks that exist for other reasons.
+//! parsed once and leaked. An atomic index lets each surface pick up a
+//! language change on its next frame.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,7 +35,7 @@ pub struct Catalog {
     /// The BCP-47 tag, which is also the file's stem: `zh-CN` <- `zh-CN.json`.
     pub code: String,
     /// What this language calls itself, from `language.name`. Shown in the
-    /// picker, so it is written in the language it names -- a menu entry
+    /// settings, so it is written in the language it names -- a menu entry
     /// reading "Chinese" is no use to someone looking for 简体中文.
     pub name: String,
     strings: HashMap<String, String>,
@@ -119,7 +117,7 @@ fn catalogs() -> &'static [&'static Catalog] {
             }
         }
         // English keeps index 0 and the rest sort behind it. Index 0 is where
-        // `ACTIVE` starts and where the picker's cycle begins, so a catalog
+        // `ACTIVE` starts and where the settings' list begins, so a catalog
         // whose tag happens to sort before `en-US` must not be able to take
         // the seat of the language the app opens in.
         out[1..].sort_by(|a, b| a.code.cmp(&b.code));
@@ -161,6 +159,10 @@ fn builtin() -> &'static Catalog {
 /// directory, which is what makes `cargo run` from the repo find the tree's own
 /// copies without an install step.
 fn on_disk() -> Vec<(String, PathBuf)> {
+    #[cfg(feature = "ui-lab")]
+    if cfg!(feature = "ui-lab") {
+        return vec![("zh-CN".into(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("languages/zh-CN.json"))];
+    }
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
@@ -193,7 +195,7 @@ fn on_disk() -> Vec<(String, PathBuf)> {
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// Every language the app can currently speak, English first by sort order.
-/// What the picker cycles through and what `--lang` is checked against.
+/// What the settings list and what `--lang` is checked against.
 pub fn available() -> &'static [&'static Catalog] {
     catalogs()
 }
@@ -201,12 +203,6 @@ pub fn available() -> &'static [&'static Catalog] {
 /// The tag in force.
 pub fn active() -> &'static str {
     &catalogs()[ACTIVE.load(Ordering::Relaxed)].code
-}
-
-/// What the active language calls itself -- the chrome strip's label, so the
-/// name beside the key that changes it is readable to whoever wants it.
-pub fn current_name() -> &'static str {
-    &catalogs()[ACTIVE.load(Ordering::Relaxed)].name
 }
 
 /// Switch languages, by tag. Matching is case-insensitive, and a bare primary
@@ -228,15 +224,6 @@ pub fn set(tag: &str) -> bool {
             true
         }
         None => false,
-    }
-}
-
-/// Move to the next language (the picker's key). A no-op with only English
-/// installed, which is the state the key is not offered in.
-pub fn cycle() {
-    let n = catalogs().len();
-    if n > 1 {
-        ACTIVE.store((ACTIVE.load(Ordering::Relaxed) + 1) % n, Ordering::Relaxed);
     }
 }
 
@@ -312,18 +299,6 @@ pub fn en(key: &str) -> &'static str {
         .unwrap_or_else(|| Box::leak(key.to_string().into_boxed_str()))
 }
 
-/// The active catalog as JSON, for the browser pages -- which are surfaces of
-/// the same app and speak the same language as the picker that launched them.
-///
-/// English is MERGED underneath, so the page gets one complete map and needs no
-/// fallback logic of its own: the same per-key rule the terminal side has.
-pub fn catalog_json() -> serde_json::Value {
-    let all = catalogs();
-    let mut out = all[0].strings.clone();
-    out.extend(all[ACTIVE.load(Ordering::Relaxed)].strings.clone());
-    serde_json::json!({ "code": active(), "strings": out })
-}
-
 /// Substitute `{name}` placeholders in a template. Used by `t!` when arguments
 /// are given; a translator moves a placeholder wherever their grammar wants it,
 /// and one they drop simply does not appear.
@@ -394,7 +369,7 @@ mod tests {
     /// a JSON file has any reason to have noticed.
     #[test]
     fn a_catalog_survives_whatever_encoding_it_was_saved_in() {
-        const TEXT: &str = r#"{"language.name":"Francais","page.done":"Termine"}"#;
+        const TEXT: &str = r#"{"language.name":"Francais","root.help":"Aide"}"#;
         let mut utf16 = vec![0xFFu8, 0xFE];
         for u in TEXT.encode_utf16() {
             utf16.extend_from_slice(&u.to_le_bytes());
@@ -546,100 +521,42 @@ mod tests {
         }
     }
 
-    /// Every key the browser pages ask for has to EXIST. A key the page names
-    /// and the catalog does not have is silent at runtime -- the element simply
-    /// keeps the English in the markup -- so a typo in a `data-t` would ship a
-    /// page that is translated except for one label nobody can explain.
+    /// Every key the source names has to EXIST: one that does not is printed as
+    /// itself, on the one screen nobody opened before the release.
     ///
-    /// Four ways a page names a key, all covered: `data-t` on an element,
-    /// `data-t-title` for a tooltip, `data-t-placeholder` for an input's ghost
-    /// text, and `T(...)` in its script, in either quote. The help modal's keys
-    /// are built from each `?` button's `data-h`, so those are checked as the
-    /// pair of keys they resolve to.
+    /// Read off the source text, because a key is a string and nothing else
+    /// checks it. Keys that are put together at runtime are walked by the
+    /// tables they come from (`gui/knobs.rs`).
     #[test]
-    fn the_pages_only_ask_for_keys_the_catalog_has() {
+    fn the_source_only_asks_for_keys_the_catalog_has() {
+        const FAMILIES: [&str; 7] =
+            ["aim.", "bench.", "board.", "console.", "crop.", "den.", "root."];
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                match e.path() {
+                    p if p.is_dir() => sources(&p, out),
+                    p if p.extension().is_some_and(|x| x == "rs") => out.push(p),
+                    _ => {}
+                }
+            }
+        }
         let en = Catalog::parse(FALLBACK, EN_US).unwrap().strings;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for page in ["review.html", "vr.html"] {
-            let html = std::fs::read_to_string(dir.join(page)).expect("page is missing");
-            let mut want: Vec<String> = Vec::new();
-            for (attr, prefix) in [
-                ("data-t=\"", ""),
-                ("data-t-title=\"", ""),
-                ("data-t-placeholder=\"", ""),
-            ] {
-                let mut rest = html.as_str();
-                while let Some(i) = rest.find(attr) {
-                    rest = &rest[i + attr.len()..];
-                    let end = rest.find('"').expect("unterminated attribute");
-                    want.push(format!("{prefix}{}", &rest[..end]));
-                    rest = &rest[end..];
+        let mut files = Vec::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut missing = std::collections::BTreeSet::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            for lit in text.split('"') {
+                let key = FAMILIES.iter().any(|p| lit.starts_with(p))
+                    && lit.split('.').all(|w| !w.is_empty())
+                    && lit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+                    && !lit.ends_with(".json");
+                if key && !en.contains_key(lit) {
+                    missing.insert(format!("{lit} ({})", f.file_name().unwrap().to_string_lossy()));
                 }
             }
-            // T('key') -- the LITERAL calls only, in whichever quote the page
-            // writes them. A `T('prefix.' + x)` names a family rather than a
-            // key; those families reach the catalog through the markup's own
-            // `data-t`/`data-h` instead, which is why both are scanned.
-            for (open, quote) in [("T('", '\''), ("T(\"", '"')] {
-                let mut rest = html.as_str();
-                while let Some(i) = rest.find(open) {
-                    rest = &rest[i + open.len()..];
-                    if let Some(end) = rest.find(quote) {
-                        let concatenated = rest[end + 1..].trim_start().starts_with('+');
-                        if !concatenated {
-                            want.push(rest[..end].to_string());
-                        }
-                        rest = &rest[end..];
-                    }
-                }
-            }
-            // each ? button resolves to a title and a body
-            let mut rest = html.as_str();
-            while let Some(i) = rest.find("data-h=\"") {
-                rest = &rest[i + 8..];
-                let end = rest.find('"').expect("unterminated attribute");
-                let h = &rest[..end];
-                want.push(format!("page.help.{h}.title"));
-                want.push(format!("page.help.{h}.body"));
-                rest = &rest[end..];
-            }
-            let mut missing: Vec<&str> = want
-                .iter()
-                .filter(|k| !en.contains_key(*k))
-                .map(|k| k.as_str())
-                .collect();
-            missing.sort();
-            missing.dedup();
-            assert!(missing.is_empty(), "{page} asks for keys en-US.json does not have: {missing:?}");
         }
-    }
-
-    /// A translated `<option>` carries an explicit `value`.
-    ///
-    /// An option with no `value` attribute takes its value from its own TEXT,
-    /// and translating the page is exactly the act of replacing that text. The
-    /// value is a recipe's identity -- `steady`, `cautious`, `off` -- and it
-    /// crosses to `style.rs` through `from_label`, so it has to read the same
-    /// in every language. Without the attribute the page posts the Chinese
-    /// word, or (once the script's own `select.value = 'steady'` matches no
-    /// option) the empty string, and the styling request is refused.
-    #[test]
-    fn a_translated_option_carries_its_value_as_an_attribute() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for page in ["review.html", "vr.html"] {
-            let html = std::fs::read_to_string(dir.join(page)).expect("page is missing");
-            let mut rest = html.as_str();
-            while let Some(i) = rest.find("<option") {
-                rest = &rest[i..];
-                let end = rest.find('>').expect("unterminated tag");
-                let tag = &rest[..end];
-                assert!(
-                    !tag.contains("data-t=\"") || tag.contains("value=\""),
-                    "{page} has a translated option with no value attribute: {tag}>"
-                );
-                rest = &rest[end..];
-            }
-        }
+        assert!(missing.is_empty(), "keys en-US.json does not have: {missing:?}");
     }
 
     /// A placeholder is the one thing a translation can get wrong that changes

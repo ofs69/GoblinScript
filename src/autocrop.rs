@@ -95,7 +95,7 @@ const SEARCH_KEEP_CONF: f64 = 0.88; // incumbent conf at which a shot is kept
 /// One crop rect as FRACTIONS of the frame -- `(x, y, w, h)`, origin top
 /// left; identity is `(0.0, 0.0, 1.0, 1.0)`. Fractions and not pixels because
 /// the same rect describes every copy of the picture: the normalized file the
-/// decode crops, the original the review page streams, and the squashed
+/// decode crops, the original the bench may play, and the squashed
 /// square the encoder reads (grid cells rescale the frame linearly on both
 /// axes, so a fraction is a fraction in all three).
 pub type Rect = (f64, f64, f64, f64);
@@ -109,11 +109,12 @@ fn is_whole(r: Rect) -> bool {
     r.2 >= 1.0 - 1e-6 && r.3 >= 1.0 - 1e-6
 }
 
+#[derive(Clone)]
 pub struct Plan {
     /// (first frame, rect) per segment, consecutive equal rects merged.
     pub segs: Vec<(usize, Rect)>,
     /// The rects the PROBE decided, before any hand correction: what the crop
-    /// page's "auto" restores, and what its readout compares a drawn rect to.
+    /// check's "auto" restores, and what its readout compares a drawn rect to.
     pub auto: Vec<(usize, Rect)>,
     /// A human drew the rects in `segs`. A hand-aimed plan is the aim, so it
     /// is never re-probed and never expires with a retuned recipe.
@@ -148,9 +149,9 @@ impl Plan {
             .collect()
     }
 
-    /// What the review page draws. `fps` is the FRAME grid the segment starts
+    /// What the bench draws. `fps` is the FRAME grid the segment starts
     /// are counted on (`Manifest::grid_fps`), so the times come out on the
-    /// VIDEO clock the page already plays against.
+    /// VIDEO clock the bench plays against.
     pub fn view(&self, fps: f64) -> View {
         View {
             segs: self
@@ -192,11 +193,11 @@ impl Plan {
     }
 }
 
-/// One segment as the review page reads it: when it starts on the video
+/// One segment as the bench reads it: when it starts on the video
 /// clock, and its rect in FRAME FRACTIONS. Grid cells are a linear rescale of
 /// the frame on both axes (the encoder decodes the picture squashed to a
-/// square), so the fractions hold for whichever copy of the picture the page
-/// happens to stream -- the original, or the normalized 480p one.
+/// square), so the fractions hold for whichever copy of the picture is playing
+/// -- the original, or the normalized one.
 #[derive(Clone, serde::Serialize)]
 pub struct ViewSeg {
     pub t_ms: f64,
@@ -207,7 +208,7 @@ pub struct ViewSeg {
 }
 
 /// The plan as a readout: the segments plus the two numbers the stage line
-/// prints, so the page can say what the crop did as well as show it.
+/// prints, so the bench can say what the crop did as well as show it.
 #[derive(Clone, serde::Serialize)]
 pub struct View {
     pub segs: Vec<ViewSeg>,
@@ -249,6 +250,52 @@ fn shot_frames(cuts_ms: &[f64], fps: f64) -> Vec<usize> {
     f
 }
 
+type Window = Vec<Vec<u8>>;
+
+/// Read exactly one sampling window. A short tail never casts a vote.
+fn read_window(
+    video: &Path,
+    man: &Manifest,
+    start: usize,
+    filters: Option<&str>,
+) -> Result<Option<Window>> {
+    let (res, k) = (man.enc_res, man.tubelet_stride);
+    let count = (man.clip_len / 2) * 2 * k + k;
+    let mut dec = Decoder::open_at(video, res, res, man.grid_fps, None, start, filters)?;
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut frame = Vec::new();
+        if !dec.next_frame(&mut frame)? {
+            return Ok(None);
+        }
+        frames.push(frame);
+    }
+    Ok(Some(frames))
+}
+
+/// Every probe begins at frame zero. Prepare that same first window during
+/// session setup, then hand it to the existing one-window queue.
+pub struct Input {
+    pub dims: (usize, usize),
+    plain: Option<String>,
+    first: Option<Window>,
+}
+
+pub fn start(
+    video: &Path, dims: Option<(usize, usize)>, man: &Manifest, photo: Option<&str>,
+) -> Result<Input> {
+    crate::cancel::check()?;
+    let dims = match dims {
+        Some(size) => size,
+        None => crate::ffmpeg::dims(video)?,
+    };
+    // Uncropped samples soften a taller normalize just like the encoder.
+    let soften = soften_arg(dims.1 as u32, man.transcode.height);
+    let plain = crate::exposure::join_filters(photo, soften.as_deref());
+    let first = read_window(video, man, 0, plain.as_deref())?;
+    Ok(Input { dims, plain, first })
+}
+
 /// The probe: sparse native-rate windows -> attention votes -> the plan.
 ///
 /// `cuts_ms` are cut times in MILLISECONDS (as `boundaries::find_cuts`
@@ -257,6 +304,7 @@ fn shot_frames(cuts_ms: &[f64], fps: f64) -> Vec<usize> {
 #[allow(clippy::too_many_arguments)]
 pub fn probe(
     video: &Path,
+    input: Input,
     enc: &mut Session,
     mask: &mut Session,
     head: Option<&mut Session>,
@@ -266,6 +314,7 @@ pub fn probe(
     photo: Option<&str>,
     pb: &ProgressBar,
 ) -> Result<Plan> {
+    let Input { dims: (vw, vh), plain, mut first } = input;
     let (res, k) = (man.enc_res, man.tubelet_stride);
     let group = (man.clip_len / 2) * 2 * k;
     let grid = man.grid;
@@ -299,13 +348,6 @@ pub fn probe(
     let mut row_max = vec![0u8; res];
     let mut col_max = vec![0u8; res];
 
-    // uncropped reads of a taller-than-spec normalize soften to the spec
-    // height first -- the same pixels the uncropped ENCODE decode will read
-    // -- and every read applies the clip's exposure correction (`photo`)
-    let (vw, vh) = crate::ffmpeg::dims(video)?;
-    let soften = soften_arg(vh as u32, man.transcode.height);
-    let plain = crate::exposure::join_filters(photo, soften.as_deref());
-
     // The probe decodes run one window ahead of the GPU on their own thread:
     // each window is a fresh ffmpeg seek plus ~2 s of frames, and it used to
     // sit between two `encode_window` calls. The channel is bounded at one
@@ -314,21 +356,16 @@ pub fn probe(
     // window means the clip ended there: the worker stops and the main loop
     // breaks, and the earlier windows stand.
     std::thread::scope(|sc| -> Result<()> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<Vec<Vec<u8>>>>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<Window>>>(1);
         let starts_ref = &starts;
         let plain = plain.as_deref();
         sc.spawn(move || {
             for &start in starts_ref {
-                let one = (|| -> Result<Option<Vec<Vec<u8>>>> {
-                    let mut dec =
-                        Decoder::open_at(video, res, res, man.grid_fps, None, start, plain)?;
-                    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(group + k);
-                    let mut f = Vec::new();
-                    while frames.len() < group + k && dec.next_frame(&mut f)? {
-                        frames.push(std::mem::take(&mut f));
-                    }
-                    Ok((frames.len() == group + k).then_some(frames))
-                })();
+                let one = if start == 0 {
+                    Ok(first.take())
+                } else {
+                    read_window(video, man, start, plain)
+                };
                 let stop = matches!(one, Ok(None) | Err(_));
                 if tx.send(one).is_err() || stop {
                     break; // the probe side is done, or this clip is
@@ -404,17 +441,9 @@ pub fn probe(
                 let (mut sum, mut n) = (0.0, 0usize);
                 for &st in &mine {
                     crate::cancel::check()?;
-                    let mut dec = Decoder::open_at(
-                        video, res, res, man.grid_fps, None, st, crop.as_deref(),
-                    )?;
-                    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(group + k);
-                    let mut f = Vec::new();
-                    while frames.len() < group + k && dec.next_frame(&mut f)? {
-                        frames.push(std::mem::take(&mut f));
-                    }
-                    if frames.len() < group + k {
+                    let Some(frames) = read_window(video, man, st, crop.as_deref())? else {
                         continue;
-                    }
+                    };
                     let win: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
                     crate::encode::encode_window(
                         enc, man, &win, man.int8_scale, row_bytes, &mut x, &mut slab,
@@ -928,6 +957,19 @@ struct PlanFile {
     manual: bool,
 }
 
+impl PlanFile {
+    fn plan(self) -> Plan {
+        Plan {
+            placed: 0,
+            auto: if self.auto.is_empty() { self.segs.clone() } else { self.auto },
+            segs: self.segs,
+            manual: self.manual,
+            grid: self.grid,
+            escape_share: self.escape_share,
+        }
+    }
+}
+
 /// The cached plan, when it is one this run may use.
 ///
 /// A PROBED plan is a pure function of (clip, bundle, recipe, exposure), so
@@ -944,16 +986,15 @@ pub fn read_cached(dir: &Path, man: &Manifest, gamma: f64) -> Option<Plan> {
         && p.basis_id == man.basis_id
         && p.recipe == recipe_id()
         && p.gamma == gamma;
-    (p.grid == man.grid && (fresh || p.manual))
-        .then_some(Plan {
-            placed: 0,
-            auto: if p.auto.is_empty() { p.segs.clone() } else { p.auto },
-            segs: p.segs,
-            manual: p.manual,
-            grid: p.grid,
-            escape_share: p.escape_share,
-        })
-        .filter(Plan::is_runnable)
+    (p.grid == man.grid && (fresh || p.manual)).then(|| p.plan()).filter(Plan::is_runnable)
+}
+
+/// The plan a draft in `dir` was made with, whichever model asked for it, and
+/// the exposure it was read under.
+pub fn read_drafted(dir: &Path) -> Option<(Plan, f64)> {
+    let p: PlanFile = serde_json::from_slice(&std::fs::read(dir.join("autocrop.json")).ok()?).ok()?;
+    let gamma = p.gamma;
+    Some((p.plan(), gamma))
 }
 
 pub fn write_cached(dir: &Path, man: &Manifest, plan: &Plan, gamma: f64) -> Result<()> {

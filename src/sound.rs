@@ -1,32 +1,23 @@
-//! Everything the app makes noise with, in two independent halves.
+//! How loud the app is, and the music.
 //!
-//! **The effects** -- a Game Boy-flavoured boot chime, a finished-batch jingle,
-//! and the small square-wave punctuation the interface makes as it works -- are
-//! synthesized here, sample by sample, and played through rodio. No audio
-//! assets, no decoders.
-//!
-//! **The music** is the `music/` playlist, played through the operating
-//! system's General MIDI synthesizer (see the soundtrack section below). Real
-//! arrangements, played as written.
+//! The music is the `music/` playlist, played through the operating system's
+//! General MIDI synthesizer (see the soundtrack section below). Real
+//! arrangements, played as written. What the app says about its work is in
+//! `cue.rs`, which asks here whether it may.
 //!
 //! Everything is best-effort: on a machine with no audio device, no synth, or a
 //! headless CI run, the calls are silent no-ops and nothing upstream notices.
-//!
-//! Two rules keep the punctuation from becoming a nuisance. It is MUTABLE (the
-//! picker's M key, `--mute`, remembered in settings), and it only fires on
-//! events a human caused or would want to hear across the room -- a finished
-//! stage, a failure, a skip -- never per keystroke and never on a piped run,
-//! where an overnight batch would be blipping to nobody.
 
 // The soundtrack plays through winmm, so on any other target the score
 // machinery below is compiled and never called.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use rodio::{OutputStream, OutputStreamHandle, Sink};
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-
-const SAMPLE_RATE: u32 = 44_100;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 
 /// Global mute. Checked at the top of every play call, so muting mid-batch
 /// silences the next sound rather than needing to reach anything already
@@ -37,30 +28,25 @@ pub fn set_muted(m: bool) {
     MUTED.store(m, Ordering::Relaxed);
 }
 
+/// Somebody is listening although nothing is a terminal: the app is a window.
+static AUDIENCE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_audience(on: bool) {
+    AUDIENCE.store(on, Ordering::Relaxed);
+}
+
 pub fn muted() -> bool {
     MUTED.load(Ordering::Relaxed)
 }
 
-/// What the app is currently making noise with. Three states rather than two
-/// independent switches, because "background track but no blips" is a
-/// combination nobody has ever wanted and a second key to explain.
+/// The three sound settings offered by the window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Audio {
-    /// The music playlist and the effects.
+    /// The music playlist and the cues.
     Full,
-    /// Effects only -- chimes, stage blips, the failure buzz.
-    Blips,
+    /// The cues only.
+    Cues,
     Silent,
-}
-
-impl Audio {
-    pub fn label(self) -> &'static str {
-        match self {
-            Audio::Full => crate::t!("audio.music"),
-            Audio::Blips => crate::t!("audio.blips"),
-            Audio::Silent => crate::t!("audio.silent"),
-        }
-    }
 }
 
 pub fn audio_mode() -> Audio {
@@ -69,24 +55,17 @@ pub fn audio_mode() -> Audio {
     } else if music_on() {
         Audio::Full
     } else {
-        Audio::Blips
+        Audio::Cues
     }
 }
 
-/// Advance the audio mode and return the new one (the picker's M key).
-/// full -> blips -> silent -> full.
-pub fn cycle_audio() -> Audio {
-    let next = match audio_mode() {
-        Audio::Full => Audio::Blips,
-        Audio::Blips => Audio::Silent,
-        Audio::Silent => Audio::Full,
-    };
-    match next {
+pub fn set_audio(to: Audio) {
+    match to {
         Audio::Full => {
             set_muted(false);
             set_music(true);
         }
-        Audio::Blips => {
+        Audio::Cues => {
             set_muted(false);
             set_music(false);
         }
@@ -95,202 +74,12 @@ pub fn cycle_audio() -> Audio {
             set_muted(true);
         }
     }
-    next
 }
 
-/// Play a finished buffer and return immediately.
-///
-/// The whole audio pipeline is owned by a short-lived thread that blocks until
-/// the sound ends, so it is never cut off, while the caller moves on. rodio's
-/// stream handle is not `Send`-safe to park in a static, so each effect opens
-/// its own -- which is why these stay rare and short.
-fn fire(samples: Vec<f32>) {
-    // Muted, or nobody there: a redirected run is a batch job, and a batch job
-    // blipping at an empty room four times per video is the exact nuisance the
-    // module docs promise not to be. One gate, so no call site can forget it.
-    if muted() || !std::io::stdout().is_terminal() {
-        return;
-    }
-    std::thread::spawn(move || {
-        if let Ok((_stream, handle)) = OutputStream::try_default() {
-            if let Ok(sink) = Sink::try_new(&handle) {
-                sink.append(rodio::buffer::SamplesBuffer::new(1, SAMPLE_RATE, samples));
-                sink.sleep_until_end();
-            }
-        }
-    });
-}
-
-/// Holds the audio pipeline alive while it plays. Dropping it (when the intro
-/// ends, or the user skips) stops the sound -- which is exactly what we want.
-pub struct Boot {
-    _stream: OutputStream,
-    _handle: OutputStreamHandle,
-    _sink: Sink,
-}
-
-/// Start the chime. Returns the live pipeline to keep in scope for the duration
-/// of the animation; `None` if no audio device is available.
-pub fn play_boot() -> Option<Boot> {
-    if muted() {
-        return None;
-    }
-    let (stream, handle) = OutputStream::try_default().ok()?;
-    let sink = Sink::try_new(&handle).ok()?;
-    sink.append(rodio::buffer::SamplesBuffer::new(1, SAMPLE_RATE, synth()));
-    Some(Boot { _stream: stream, _handle: handle, _sink: sink })
-}
-
-/// The "processing finished" jingle, once per batch that drafted something.
-pub fn play_done() {
-    fire(done_synth());
-}
-
-/// A stage cleared (normalize, cuts, encode, model). Deliberately tiny -- it
-/// punctuates a long run without becoming the run's soundtrack.
-pub fn play_stage() {
-    fire(stage_synth());
-}
-
-/// A video failed. Dissonant and falling, so it reads as bad from another room.
-pub fn play_error() {
-    fire(error_synth());
-}
-
-/// A video was skipped because it already had a script: a short goblin grumble,
-/// low and unhappy but not alarming -- nothing went wrong.
-pub fn play_skip() {
-    fire(skip_synth());
-}
-
-/// A picker toggle (select, overwrite, mute-off, theme). One short click.
-pub fn play_click() {
-    fire(click_synth());
-}
-
-/// A 50%-duty square wave sampled at fractional `phase` (cycles). Buzzy on
-/// purpose -- it is the chiptune voice.
-fn square(phase: f32) -> f32 {
-    if phase.fract() < 0.5 {
-        1.0
-    } else {
-        -1.0
-    }
-}
-
-/// Mix one enveloped note into `buf`. `decay` sets the exponential ring-down;
-/// `sine` blends a pure sine in (0 = raw square, higher = softer, bell-like) so
-/// the big note rings instead of just buzzing.
-#[allow(clippy::too_many_arguments)]
-fn add_tone(
-    buf: &mut [f32],
-    start_s: f32,
-    dur_s: f32,
-    freq: f32,
-    amp: f32,
-    decay: f32,
-    sine: f32,
-) {
-    let sr = SAMPLE_RATE as f32;
-    let start = (start_s * sr) as usize;
-    let n = (dur_s * sr) as usize;
-    for i in 0..n {
-        let idx = start + i;
-        if idx >= buf.len() {
-            break;
-        }
-        let t = i as f32 / sr;
-        let phase = freq * t;
-        let wave = square(phase) * (1.0 - sine)
-            + (2.0 * std::f32::consts::PI * phase).sin() * sine;
-        // 3 ms attack (no click) then an exponential decay
-        let env = (t / 0.003).min(1.0) * (-t * decay).exp();
-        buf[idx] += wave * amp * env;
-    }
-}
-
-/// The whole ~1.3 s chime as mono f32 samples: a C-E-G power-up run, then a
-/// ringing C6 "DING" with a soft octave-down body under it.
-fn synth() -> Vec<f32> {
-    let mut buf = vec![0.0f32; (SAMPLE_RATE as f32 * 1.4) as usize];
-
-    // rising power-up blips (short, pure square)
-    add_tone(&mut buf, 0.00, 0.06, 523.25, 0.12, 8.0, 0.0); // C5
-    add_tone(&mut buf, 0.06, 0.06, 659.25, 0.12, 8.0, 0.0); // E5
-    add_tone(&mut buf, 0.12, 0.06, 783.99, 0.12, 8.0, 0.0); // G5
-    // the DING: a high C that rings down, square+sine so it chimes
-    add_tone(&mut buf, 0.20, 1.15, 1046.50, 0.22, 3.2, 0.45); // C6
-    // a quiet octave below for body
-    add_tone(&mut buf, 0.20, 1.15, 523.25, 0.10, 3.2, 0.60); // C5
-
-    clamp(&mut buf);
-    buf
-}
-
-/// The "done" jingle: a brighter C-E-G-C run that resolves onto a ringing C
-/// major triad -- a clear "finished, and it went well" flourish, distinct from
-/// the two-part boot chime.
-fn done_synth() -> Vec<f32> {
-    let mut buf = vec![0.0f32; (SAMPLE_RATE as f32 * 1.6) as usize];
-
-    // ascending run
-    add_tone(&mut buf, 0.00, 0.10, 523.25, 0.14, 7.0, 0.0); // C5
-    add_tone(&mut buf, 0.10, 0.10, 659.25, 0.14, 7.0, 0.0); // E5
-    add_tone(&mut buf, 0.20, 0.10, 783.99, 0.14, 7.0, 0.0); // G5
-    // the resolve: a C-major triad that rings down
-    add_tone(&mut buf, 0.30, 1.25, 1046.50, 0.18, 2.6, 0.45); // C6
-    add_tone(&mut buf, 0.30, 1.25, 783.99, 0.11, 2.6, 0.50); // G5
-    add_tone(&mut buf, 0.30, 1.25, 659.25, 0.09, 2.6, 0.50); // E5
-
-    clamp(&mut buf);
-    buf
-}
-
-/// A stage blip: one 60 ms square note, quiet. Short enough that four of them
-/// across a video read as punctuation rather than a tune.
-fn stage_synth() -> Vec<f32> {
-    let mut buf = vec![0.0f32; (SAMPLE_RATE as f32 * 0.14) as usize];
-    add_tone(&mut buf, 0.00, 0.06, 987.77, 0.09, 9.0, 0.15); // B5
-    clamp(&mut buf);
-    buf
-}
-
-/// The failure buzz: a minor second (two tones a semitone apart) beating
-/// against each other, sliding down. Dissonance is the point -- it must not be
-/// mistakable for any of the cheerful sounds.
-fn error_synth() -> Vec<f32> {
-    let mut buf = vec![0.0f32; (SAMPLE_RATE as f32 * 0.75) as usize];
-    add_tone(&mut buf, 0.00, 0.30, 233.08, 0.16, 3.0, 0.0); // Bb3
-    add_tone(&mut buf, 0.00, 0.30, 246.94, 0.16, 3.0, 0.0); // B3 -- the grind
-    add_tone(&mut buf, 0.28, 0.42, 185.00, 0.15, 2.6, 0.0); // F#3
-    add_tone(&mut buf, 0.28, 0.42, 174.61, 0.15, 2.6, 0.0); // F3
-    clamp(&mut buf);
-    buf
-}
-
-/// The skip grumble: two low, fast, buzzy notes -- a goblin muttering that this
-/// one was already done.
-fn skip_synth() -> Vec<f32> {
-    let mut buf = vec![0.0f32; (SAMPLE_RATE as f32 * 0.34) as usize];
-    add_tone(&mut buf, 0.00, 0.11, 146.83, 0.13, 7.0, 0.0); // D3
-    add_tone(&mut buf, 0.11, 0.16, 123.47, 0.13, 6.0, 0.0); // B2
-    clamp(&mut buf);
-    buf
-}
-
-/// A UI click: 25 ms of high square, barely there.
-fn click_synth() -> Vec<f32> {
-    let mut buf = vec![0.0f32; (SAMPLE_RATE as f32 * 0.06) as usize];
-    add_tone(&mut buf, 0.00, 0.025, 1567.98, 0.07, 22.0, 0.0); // G6
-    clamp(&mut buf);
-    buf
-}
-
-/// Square waves sum past full scale; every voice ends here.
-fn clamp(buf: &mut [f32]) {
-    for s in buf.iter_mut() {
-        *s = s.clamp(-1.0, 1.0);
-    }
+/// Whether a cue may sound at all. Not when muted, and not with nobody there:
+/// a redirected run is a batch job, and should not call out to an empty room.
+pub fn audible() -> bool {
+    !muted() && (AUDIENCE.load(Ordering::Relaxed) || std::io::stdout().is_terminal())
 }
 
 // ===========================================================================
@@ -328,18 +117,12 @@ struct Event {
     msg: u32,
 }
 
-/// A parsed piece: the messages to send, how long it runs, and the tempo it
-/// runs at.
-///
-/// The tempo map is kept rather than consumed because the header animates ON
-/// the music (`music_beat`) -- flattening everything to seconds is right for
-/// playback and useless for anything that has to land on a beat.
+/// A parsed piece: the messages to send, how long it runs, and the ticks one
+/// dances to, in seconds.
 struct Score {
     events: Vec<Event>,
     end_s: f32,
-    /// `(from this second, microseconds per quarter note)`, in order, always
-    /// opening at 0.0 with whatever the file starts at.
-    tempo: Vec<(f32, f64)>,
+    ticks: Vec<f32>,
 }
 
 /// How loud the music sits under the work. Three named steps cycled with one
@@ -405,10 +188,6 @@ impl Volume {
     fn from_idx(i: u8) -> Volume {
         Volume::ALL[(i as usize) % Volume::ALL.len()]
     }
-
-    pub fn next(self) -> Volume {
-        Volume::from_idx(self.idx() + 1)
-    }
 }
 
 /// The active volume step.
@@ -438,15 +217,10 @@ pub fn set_volume(v: Volume) {
     VOLUME.store(v.idx(), Ordering::Relaxed);
 }
 
-/// Advance to the next volume step and return it (the picker's V key).
-pub fn cycle_volume() -> Volume {
-    let v = volume().next();
-    set_volume(v);
-    v
-}
-
-/// Skip to the next track in the playlist (the picker's N key).
+/// Skip to the next track in the playlist.
 pub fn next_track() {
+    #[cfg(feature = "ui-lab")]
+    crate::gui::lab::stub("track");
     SKIP.store(true, Ordering::Relaxed);
 }
 
@@ -485,8 +259,8 @@ fn score_events(bytes: &[u8]) -> Option<Score> {
 
     let mut out: Vec<Event> = Vec::new();
     let mut us_per_q = 500_000f64; // 120 BPM until the file says otherwise
-    let mut tempo: Vec<(f32, f64)> = vec![(0.0, us_per_q)];
     let (mut cur_tick, mut cur_s) = (0u64, 0f64);
+    let mut tempo = vec![(0f32, us_per_q)];
 
     for (tick, _, kind) in raw {
         cur_s += (tick - cur_tick) as f64 * us_per_q / tpq / 1e6;
@@ -524,120 +298,26 @@ fn score_events(bytes: &[u8]) -> Option<Score> {
         return None;
     }
     let end = out.last().map(|e| e.at_s).unwrap_or(0.0);
-    Some(Score { events: out, end_s: end, tempo })
+    Some(Score { events: out, end_s: end, ticks: ticks(&tempo, end) })
 }
 
-// ===========================================================================
-// The beat the header animates on. The goblins were always on a fixed 240 ms
-// house beat, which is only ever right by accident: a goblin bopping at 125 BPM
-// over a track at 90 is not dancing to it, he is dancing near it.
-//
-// So the playing track publishes its own grid -- the seconds at which each
-// animation tick falls -- and `music_beat` reads the position off it. Nothing
-// runs in the audio thread but two stores: the grid is built once per track and
-// the search happens on whichever thread is drawing, a few times a second.
-// ===========================================================================
-
-/// The tick the animation wants, and the beat it falls back to when no music is
-/// playing. Fast enough to read as motion, slow enough that the picker's 120 ms
-/// redraw never drops a frame of it.
-pub const ANIM_TICK_MS: u64 = 240;
-
-/// The playing track's tick times, in seconds on its own clock. Empty when
-/// nothing is playing.
-static GRID: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
-
-/// When the playing track's clock read zero, in millis on `epoch`. `i64::MIN`
-/// means nothing is playing and the header should use its own beat.
-static TRACK_ZERO_MS: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(i64::MIN);
-
-/// One monotonic origin for the whole process, so a track's position can be
-/// published as a single integer instead of an `Instant` behind a lock.
-fn epoch() -> std::time::Instant {
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    *T0.get_or_init(std::time::Instant::now)
-}
-
-fn now_ms() -> i64 {
-    epoch().elapsed().as_millis() as i64
-}
-
-/// Subdivide a piece's quarter notes into animation ticks.
-///
-/// A quarter note is far too slow to animate on -- at 100 BPM it is 600 ms, and
-/// a goblin changing pose twice a second reads as a slideshow -- so each one is
-/// split into however many parts land nearest `ANIM_TICK_MS`. That keeps every
-/// pose ON a musical subdivision (eighths at most tempos, quarters when the
-/// track is already fast) while the motion itself stays at the rate the poses
-/// were drawn for.
-///
-/// Nonsense tempos are clamped rather than refused: a quarter note of a
-/// microsecond is a corrupt file, and it must not become an unbounded loop.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn tick_grid(tempo: &[(f32, f64)], end_s: f32) -> Vec<f32> {
-    /// The slowest and fastest a quarter note is believed to be, seconds.
-    const QUARTER: std::ops::RangeInclusive<f32> = 0.05..=4.0;
-
-    let mut out = Vec::new();
-    let (mut t, mut i) = (0f32, 0usize);
+/// The ticks of a piece: every quarter note in as many parts as come closest to
+/// 240 ms, which is how long a pose of a dance is. So a step is on a musical
+/// beat whatever the tempo, and no faster and no slower than one can dance.
+/// `tempo` is from which second on a quarter takes how many microseconds.
+fn ticks(tempo: &[(f32, f64)], end_s: f32) -> Vec<f32> {
+    let (mut out, mut t, mut i) = (Vec::new(), 0f32, 0);
     while t < end_s {
-        while i + 1 < tempo.len() && tempo[i + 1].0 <= t {
+        while i + 1 < tempo.len() && tempo[i + 1].0 <= t + 1e-3 {
             i += 1;
         }
-        let quarter = ((tempo[i].1 / 1e6) as f32).clamp(*QUARTER.start(), *QUARTER.end());
-        let parts = (quarter * 1000.0 / ANIM_TICK_MS as f32).round().max(1.0) as usize;
-        let step = quarter / parts as f32;
-        for p in 0..parts {
-            out.push(t + step * p as f32);
-        }
+        // a broken file must not make this endless
+        let quarter = ((tempo[i].1 / 1e6) as f32).clamp(0.05, 4.0);
+        let parts = (quarter / 0.24).round().max(1.0);
+        out.extend((0..parts as usize).map(|p| t + quarter * p as f32 / parts));
         t += quarter;
     }
     out
-}
-
-/// Hand the header the grid of the track now starting, and clear it when the
-/// track ends -- a stale grid would have him dancing to a piece that stopped.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn publish_grid(ticks: Vec<f32>) {
-    if let Ok(mut g) = GRID.lock() {
-        *g = ticks;
-    }
-}
-
-/// Where the playing track has got to, as millis on `epoch` at which its clock
-/// read zero. `None` parks the header back on its own beat.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn publish_position(clock_s: Option<f32>) {
-    let v = match clock_s {
-        Some(c) => now_ms() - (c * 1000.0) as i64,
-        None => i64::MIN,
-    };
-    TRACK_ZERO_MS.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Which animation tick the playing track is on, or `None` when there is no
-/// music to be on the beat of.
-///
-/// Past the end of the grid the count keeps running at the final spacing: a
-/// track's last message lands before its last sound stops, and freezing the
-/// goblins mid-step for that tail would read as the app hanging.
-pub fn music_beat() -> Option<usize> {
-    let zero = TRACK_ZERO_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if zero == i64::MIN {
-        return None;
-    }
-    let clock = (now_ms() - zero) as f32 / 1000.0;
-    let grid = GRID.lock().ok()?;
-    let n = grid.partition_point(|&t| t <= clock);
-    match n {
-        0 => grid.first().map(|_| 0),
-        n if n < grid.len() => Some(n - 1),
-        n => {
-            let step = grid.get(n - 2).map_or(0.24, |prev| (grid[n - 1] - prev).max(0.02));
-            Some(n - 1 + ((clock - grid[n - 1]) / step) as usize)
-        }
-    }
 }
 
 /// An estimate of how loud a score plays, in the same units its note
@@ -883,7 +563,7 @@ pub fn music_on() -> bool {
 pub fn set_music(on: bool) {
     MUSIC.store(on, Ordering::Relaxed);
     #[cfg(windows)]
-    if on {
+    if on && !cfg!(feature = "ui-lab") {
         MUSIC_THREAD.call_once(|| {
             std::thread::spawn(win_midi::player);
         });
@@ -894,7 +574,7 @@ pub fn set_music(on: bool) {
 /// was -- including OFF, so this can never switch music on for someone who
 /// never asked for it.
 ///
-/// Review is the one part of the app with its own audio: the page plays the
+/// Review is the one part of the app with its own audio: the bench plays the
 /// video the script was made for, and judging stroke timing against it is the
 /// whole point. A record playing over that is not atmosphere, it is
 /// interference. Because the music resumes rather than restarts, the track
@@ -913,6 +593,144 @@ impl Drop for MusicPause {
     }
 }
 
+// --- who plays what: the band in the window ------------------------------
+
+/// The parts of a score somebody in the band can be seen playing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Kick,
+    Snare,
+    Cymbal,
+    /// Guitar and bass.
+    Strings,
+    Keys,
+    /// Winds, and the bowed strings and voices that carry a tune like them.
+    Horn,
+}
+
+impl Part {
+    pub const ALL: [Part; 6] = [Part::Kick, Part::Snare, Part::Cymbal, Part::Strings, Part::Keys, Part::Horn];
+
+    /// Whose note it is, by General MIDI: channel 10 is the drum kit, and on
+    /// every other the program says the instrument. Sound effects are nobody's.
+    fn of(channel: usize, program: u8, key: u8) -> Option<Part> {
+        Some(match (channel, program) {
+            (9, _) => match key {
+                35 | 36 => Part::Kick,
+                37..=41 | 43 | 45 | 47 | 48 | 50 => Part::Snare,
+                _ => Part::Cymbal,
+            },
+            (_, 0..=23 | 80..=103) => Part::Keys,
+            (_, 24..=39 | 104..=107) => Part::Strings,
+            (_, 40..=79 | 108..=111) => Part::Horn,
+            (_, 112..=119) => Part::Snare,
+            _ => return None,
+        })
+    }
+}
+
+/// The last note of every part: when it was heard, in ms since [`epoch`] and
+/// never 0, above its key in the low 7 bits.
+static HEARD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The parts the score that is on has, a bit each.
+static LINEUP: AtomicU8 = AtomicU8::new(0);
+/// How many notes there were, and who waits for the next one.
+static NOTES: AtomicU64 = AtomicU64::new(0);
+static LISTENER: Mutex<Option<Waker>> = Mutex::new(None);
+
+fn epoch() -> Instant {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *T0.get_or_init(Instant::now)
+}
+
+fn heard(part: Part, key: u8) {
+    let ms = epoch().elapsed().as_millis() as u64 + 1;
+    HEARD[part as usize].store(ms << 7 | (key & 0x7f) as u64, Ordering::Relaxed);
+    NOTES.fetch_add(1, Ordering::Release);
+    if let Some(w) = LISTENER.lock().unwrap().take() {
+        w.wake();
+    }
+}
+
+/// Where the track is: at which tick, when it was there, and how many ticks go
+/// by in a second.
+static AT: Mutex<Option<(f32, Instant, f32)>> = Mutex::new(None);
+
+/// How far the track that is heard has come, in the ticks one dances to. None
+/// while there is no music.
+pub fn tick() -> Option<f32> {
+    let (tick, when, speed) = (*AT.lock().unwrap()).filter(|_| music_on())?;
+    Some(tick + (when.elapsed().as_secs_f32() * speed).min(1.0))
+}
+
+/// Which track the player is on, counted from 1. 0 before the first.
+static ON: AtomicUsize = AtomicUsize::new(0);
+
+/// The title and the artist of the track that is heard. None while there is no
+/// music, and for a file nobody has named.
+pub fn playing() -> Option<(&'static str, &'static str)> {
+    #[cfg(feature = "ui-lab")]
+    if cfg!(feature = "ui-lab") {
+        return (audio_mode() == Audio::Full).then_some(("In the Hall of the Mountain King", "Edvard Grieg"));
+    }
+    let n = ON.load(Ordering::Relaxed).checked_sub(1).filter(|_| music_on())?;
+    *CREDITS.get(n)?
+}
+
+/// How long until the next of those ticks.
+pub fn to_tick() -> Option<Duration> {
+    let (tick, when, speed) = (*AT.lock().unwrap()).filter(|_| music_on())?;
+    let left = (1.0 - tick.fract()) / speed - when.elapsed().as_secs_f32();
+    // the track may be paused, and nobody waits for that
+    Some(Duration::from_secs_f32(left.clamp(0.0, 0.6)))
+}
+
+/// How long ago a part played its last note, and which key it was.
+pub fn last_note(part: Part) -> Option<(Duration, u8)> {
+    let v = HEARD[part as usize].load(Ordering::Relaxed);
+    let at = Duration::from_millis((v >> 7).checked_sub(1)?);
+    Some((epoch().elapsed().saturating_sub(at), (v & 0x7f) as u8))
+}
+
+/// The parts of the score that is playing: none while the music is off, and
+/// none where there is no music to play.
+pub fn lineup() -> impl Iterator<Item = Part> {
+    let on = if music_on() { LINEUP.load(Ordering::Relaxed) } else { 0 };
+    Part::ALL.into_iter().filter(move |p| on & 1 << *p as u8 != 0)
+}
+
+/// Ends with the next note anybody in the band plays.
+pub fn next_note() -> impl Future<Output = ()> + Send {
+    let from = NOTES.load(Ordering::Acquire);
+    std::future::poll_fn(move |cx| {
+        *LISTENER.lock().unwrap() = Some(cx.waker().clone());
+        // counted before the listener is called, so none falls in between
+        if NOTES.load(Ordering::Acquire) == from { Poll::Pending } else { Poll::Ready(()) }
+    })
+}
+
+/// What a message means to the band, with the programs the channels are on.
+fn part_of(msg: u32, programs: &mut [u8; 16]) -> Option<(Part, u8)> {
+    let (ch, d1, d2) = ((msg & 0x0f) as usize, (msg >> 8 & 0x7f) as u8, msg >> 16 & 0x7f);
+    match msg & 0xf0 {
+        0xc0 => {
+            programs[ch] = d1;
+            None
+        }
+        0x90 if d2 > 0 => Some((Part::of(ch, programs[ch], d1)?, d1)),
+        _ => None,
+    }
+}
+
+/// The parts of a score that are more than a stray note.
+fn parts(events: &[Event]) -> u8 {
+    let (mut n, mut programs) = ([0; 6], [0; 16]);
+    for (p, _) in events.iter().filter_map(|e| part_of(e.msg, &mut programs)) {
+        n[p as usize] += 1;
+    }
+    n.iter().enumerate().filter(|(_, n)| **n >= 4).fold(0, |all, (i, _)| all | 1 << i)
+}
+
 /// The Windows multimedia MIDI-out player.
 ///
 /// This is the only `unsafe` in the program, and it is four calls of it: open
@@ -921,7 +739,8 @@ impl Drop for MusicPause {
 #[cfg(windows)]
 mod win_midi {
     use super::{
-        music_on, score_events, shuffled_order, volume, Volume, DEFAULT_CHAN_VOL, SCORES, SKIP,
+        heard, music_on, part_of, parts, score_events, shuffled_order, volume, Volume, AT, DEFAULT_CHAN_VOL, LINEUP, ON,
+        SCORES, SKIP,
     };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -939,6 +758,10 @@ mod win_midi {
     /// it inside a tenth of a second.
     const TICK: Duration = Duration::from_millis(8);
     const MAX_SLEEP: Duration = Duration::from_millis(60);
+    /// How long after it is sent a note comes out of the speakers. The band is
+    /// told then, or the drummer would hit before the drum sounds. Measured
+    /// with `how_late_the_synth_is`.
+    const LAG_S: f32 = 0.23;
 
     struct Out(HMIDIOUT);
 
@@ -1021,6 +844,23 @@ mod win_midi {
         }
     }
 
+    /// Strike a drum `n` times and ask `when` it was heard, given when it was
+    /// told.
+    #[cfg(test)]
+    pub fn sounds<T>(n: usize, when: impl Fn(Instant) -> T) -> Vec<T> {
+        let out = Out::open().expect("a synth");
+        let one = |_| {
+            std::thread::sleep(Duration::from_millis(1200));
+            let told = Instant::now();
+            // far too faint for a person, not for the test
+            out.send(0xb9 | 7 << 8 | 12 << 16);
+            out.send(0x99 | 37 << 8 | 90 << 16);
+            std::thread::sleep(Duration::from_millis(700));
+            when(told)
+        };
+        (0..n).map(one).collect()
+    }
+
     /// Render nothing, schedule everything: walk each score's message stream in
     /// real time, then move to the next track and wrap forever.
     pub fn player() {
@@ -1049,7 +889,7 @@ mod win_midi {
         let mut dead = 0usize;
         loop {
             let track = order[idx];
-            let Some(super::Score { events, end_s, tempo }) = score_events(SCORES[track].1) else {
+            let Some(super::Score { events, end_s, ticks }) = score_events(SCORES[track].1) else {
                 dead += 1;
                 if dead >= SCORES.len() {
                     return;
@@ -1058,6 +898,7 @@ mod win_midi {
                 continue;
             };
             dead = 0;
+            ON.store(track + 1, Ordering::Relaxed);
 
             // `clock` is time SPENT PLAYING, not wall time: it only advances
             // while the music is on, which is what makes pause/resume land the
@@ -1068,15 +909,16 @@ mod win_midi {
             let mut ringing = false;
             let mut mix = Mixer::new(super::track_gain(&events));
             mix.push_all(&out);
-            // the header dances on THIS track from here until it ends
-            super::publish_grid(super::tick_grid(&tempo, end_s));
+            // the band walks the same score, a step behind the synth
+            let (mut shown, mut programs) = (0usize, [0u8; 16]);
+            LINEUP.store(parts(&events), Ordering::Relaxed);
 
             while pos < events.len() || clock < end_s {
                 let now = Instant::now();
                 let dt = now.duration_since(last).as_secs_f32();
                 last = now;
 
-                // N: abandon this track. Checked before the pause gate, so it
+                // Skip this track. Checked before the pause gate, so it
                 // works while the music is stopped too.
                 if SKIP.swap(false, Ordering::Relaxed) {
                     break;
@@ -1087,14 +929,11 @@ mod win_midi {
                         out.silence();
                         ringing = false;
                     }
-                    // paused: the track's clock stops, so stop publishing a
-                    // position rather than let the header run on ahead of it
-                    super::publish_position(None);
                     std::thread::sleep(TICK);
                     continue;
                 }
 
-                // V: a new volume step reaches notes ALREADY SOUNDING, which is
+                // A new volume step reaches notes ALREADY SOUNDING, which is
                 // the whole reason this rides CC 7 instead of note velocity.
                 let step = volume();
                 if step != mix.step {
@@ -1103,9 +942,6 @@ mod win_midi {
                 }
 
                 clock += dt;
-                // re-stamped every pass, so a resume lands the header back on
-                // the beat in one iteration rather than drifting from the pause
-                super::publish_position(Some(clock));
 
                 while pos < events.len() && events[pos].at_s <= clock {
                     let msg = events[pos].msg;
@@ -1123,11 +959,28 @@ mod win_midi {
                     ringing = true;
                 }
 
+                while shown < events.len() && events[shown].at_s + LAG_S <= clock {
+                    if let Some((part, key)) = part_of(events[shown].msg, &mut programs) {
+                        heard(part, key);
+                    }
+                    shown += 1;
+                }
+                let heard_s = clock - LAG_S;
+                let next = ticks.partition_point(|t| *t <= heard_s);
+                *AT.lock().unwrap() = next.checked_sub(1).map(|n| {
+                    let long = ticks.get(next).map_or(0.24, |t| t - ticks[n]).max(0.02);
+                    (n as f32 + ((heard_s - ticks[n]) / long).min(1.0), Instant::now(), 1.0 / long)
+                });
+
                 // sleep until the next message is due, capped so a long rest
-                // cannot make the pause or skip keys feel stuck
-                let wait = events
-                    .get(pos)
-                    .map(|e| Duration::from_secs_f32((e.at_s - clock).max(0.0)))
+                // cannot make the pause or skip controls feel stuck
+                let sent = events.get(pos).map(|e| e.at_s);
+                let seen = events.get(shown).map(|e| e.at_s + LAG_S);
+                let wait = [sent, seen]
+                    .into_iter()
+                    .flatten()
+                    .reduce(f32::min)
+                    .map(|at| Duration::from_secs_f32((at - clock).max(0.0)))
                     .unwrap_or(MAX_SLEEP)
                     .min(MAX_SLEEP)
                     .max(TICK);
@@ -1135,7 +988,6 @@ mod win_midi {
             }
 
             out.silence();
-            super::publish_position(None);
             advance(&mut order, &mut idx, track);
         }
     }
@@ -1145,59 +997,102 @@ mod win_midi {
 mod tests {
     use super::*;
 
-    // Mute is the contract that makes the punctuation acceptable -- if a play
-    // call could ever sound while muted, the M key would be a lie.
+    /// The window names what is playing, so a track that is added needs a line
+    /// in `soundtrack.tsv`.
     #[test]
-    fn muting_silences_every_effect() {
-        set_muted(true);
-        assert!(muted());
-        assert!(play_boot().is_none(), "the boot chime respects mute");
-        // the fire-and-forget effects have no return value to assert on; what is
-        // checkable is that they return without opening a device and without
-        // panicking, which is exactly what a muted call must do
-        play_done();
-        play_stage();
-        play_error();
-        play_skip();
-        play_click();
-        set_muted(false);
-    }
-
-    // The M key walks one ring: every state reachable, and back to where it
-    // started. A cycle that could strand a user in silence would be a trap.
-    #[test]
-    fn audio_cycles_through_every_mode() {
-        set_muted(false);
-        set_music(false);
-        assert_eq!(audio_mode(), Audio::Blips);
-        assert_eq!(cycle_audio(), Audio::Silent);
-        assert!(muted(), "silent really mutes");
-        // Full would spawn the player thread and open an audio device, which a
-        // test must not do -- assert the transition target instead, then land
-        // back on the quiet state the rest of the suite expects.
-        set_muted(false);
-        set_music(false);
-        assert_eq!(audio_mode(), Audio::Blips);
-    }
-
-    // Every voice is synthesized, so guard the samples: non-empty, all finite,
-    // in range, and actually audible (not silence from a maths slip).
-    #[test]
-    fn every_voice_is_valid_audio() {
-        let voices: [(&str, Vec<f32>); 6] = [
-            ("boot", synth()),
-            ("done", done_synth()),
-            ("stage", stage_synth()),
-            ("error", error_synth()),
-            ("skip", skip_synth()),
-            ("click", click_synth()),
-        ];
-        for (name, buf) in voices {
-            assert!(!buf.is_empty(), "{name} is non-empty");
-            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "{name} is in range");
-            let peak = buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-            assert!(peak > 0.05, "{name} is too quiet (peak {peak})");
+    fn every_track_has_a_title_and_an_artist() {
+        assert_eq!(CREDITS.len(), SCORES.len());
+        for ((name, _), c) in SCORES.iter().zip(CREDITS) {
+            let (title, artist) = c.unwrap_or_else(|| panic!("{name} is not in soundtrack.tsv"));
+            assert!(!title.is_empty() && !artist.is_empty(), "{name}");
         }
+    }
+
+    /// The band hears a drum as a drum and a program as its instrument, counts
+    /// no note that is switched off, and whoever waits for a note is told.
+    #[test]
+    fn every_note_finds_its_player() {
+        let mut programs = [0u8; 16];
+        let on = |ch: u32, key: u32, vel: u32| 0x90 | ch | key << 8 | vel << 16;
+        assert_eq!(part_of(on(9, 36, 90), &mut programs), Some((Part::Kick, 36)));
+        assert_eq!(part_of(on(9, 42, 90), &mut programs), Some((Part::Cymbal, 42)));
+        assert_eq!(part_of(on(2, 60, 90), &mut programs), Some((Part::Keys, 60)));
+        assert_eq!(part_of(0xc0 | 2 | 33 << 8, &mut programs), None);
+        assert_eq!(part_of(on(2, 40, 90), &mut programs), Some((Part::Strings, 40)));
+        assert_eq!(part_of(on(2, 40, 0), &mut programs), None, "a note of no force is its end");
+        let some = |n: usize, msg: u32| (0..n).map(move |_| Event { at_s: 0.0, msg });
+        let score: Vec<Event> = some(9, on(9, 38, 80)).chain(some(2, on(1, 60, 80))).collect();
+        assert_eq!(parts(&score), 1 << Part::Snare as u8);
+
+        let mut next = Box::pin(next_note());
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        heard(Part::Horn, 70);
+        assert!(next.as_mut().poll(&mut cx).is_ready());
+        let (ago, key) = last_note(Part::Horn).unwrap();
+        assert!(ago < Duration::from_secs(5) && key == 70);
+    }
+
+    /// What the synth takes from being told a note to its coming out, listened
+    /// to on the way to the speakers.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a measurement, on a machine that plays nothing else: cargo test -- --ignored --nocapture how_late_the_synth_is"]
+    fn how_late_the_synth_is() {
+        use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let dev = rodio::cpal::default_host().default_output_device().expect("speakers");
+        let cfg = dev.default_output_config().expect("a format").config();
+        let peaks = std::sync::Arc::new(Mutex::new(Vec::<(Instant, f32)>::new()));
+        let p = peaks.clone();
+        // a stream into an output is what goes out of it
+        let ear = dev
+            .build_input_stream(
+                &cfg,
+                move |d: &[f32], _: &_| p.lock().unwrap().push((Instant::now(), d.iter().fold(0.0, |m, v| m.max(v.abs())))),
+                |e| eprintln!("{e}"),
+                None,
+            )
+            .expect("a way to listen");
+        ear.play().expect("listening");
+        let lags = win_midi::sounds(6, |told| {
+            let all = peaks.lock().unwrap();
+            let quiet = all.iter().filter(|x| x.0 < told).rev().take(20).fold(0.0f32, |m, x| m.max(x.1));
+            all.iter().find(|x| x.0 >= told && x.1 > quiet * 2.0 + 0.0002).map(|x| (x.0 - told).as_millis())
+        });
+        println!("ms from told to heard: {lags:?}");
+    }
+
+    /// A step stays on the beat through a change of tempo, and keeps about the
+    /// length one can dance to.
+    #[test]
+    fn the_ticks_follow_the_tempo() {
+        let t = ticks(&[(0.0, 500_000.0), (4.0, 1_200_000.0)], 10.0);
+        let long = |at: f32| {
+            let i = t.partition_point(|x| *x <= at);
+            t[i] - t[i - 1]
+        };
+        assert!((long(1.1) - 0.25).abs() < 1e-3 && (long(6.1) - 0.24).abs() < 1e-3, "{} {}", long(1.1), long(6.1));
+        assert!(t.windows(2).all(|w| w[1] > w[0]) && *t.last().unwrap() > 9.0);
+        for (name, bytes) in SCORES {
+            let s = score_events(bytes).unwrap();
+            assert!(s.ticks.windows(2).all(|w| w[1] > w[0]), "{name} runs forward");
+        }
+    }
+
+    #[test]
+    fn muting_silences_every_cue() {
+        set_muted(true);
+        assert!(!audible());
+        set_muted(false);
+    }
+
+    #[test]
+    fn settings_can_switch_between_cues_and_silence() {
+        set_audio(Audio::Silent);
+        assert_eq!(audio_mode(), Audio::Silent);
+        assert!(muted());
+        set_audio(Audio::Cues);
+        assert_eq!(audio_mode(), Audio::Cues);
     }
 
     // The playlist is built by build.rs from a directory listing, so an empty
@@ -1242,54 +1137,6 @@ mod tests {
                 prev = e.at_s;
             }
         }
-    }
-
-    // The grid the header dances on, built from each real track's tempo map.
-    //
-    // Three things make it usable, and all three are silent when broken: it has
-    // to cover the piece (a short grid strands the goblins extrapolating), it
-    // has to run forward (the position search is a partition point), and its
-    // spacing has to stay near the tick the poses were drawn for -- a grid of
-    // whole quarter notes at 60 BPM is a slideshow, one of thirty-seconds is a
-    // blur, and both parse perfectly well.
-    #[test]
-    fn the_beat_grid_covers_every_track_at_an_animatable_rate() {
-        for (name, bytes) in SCORES {
-            let s = score_events(bytes).unwrap();
-            let grid = tick_grid(&s.tempo, s.end_s);
-            assert!(grid.len() > 10, "{name}: a grid of {} ticks", grid.len());
-            assert!(
-                *grid.last().unwrap() >= s.end_s - 4.0,
-                "{name}: the grid stops {:.1} s short",
-                s.end_s - grid.last().unwrap()
-            );
-            let mut prev = -1.0f32;
-            for &t in &grid {
-                assert!(t.is_finite() && t > prev, "{name}: the grid runs forward");
-                prev = t;
-            }
-            let steps: Vec<f32> = grid.windows(2).map(|w| (w[1] - w[0]) * 1000.0).collect();
-            let worst = steps.iter().fold(0.0f32, |m, s| m.max((s - ANIM_TICK_MS as f32).abs()));
-            assert!(
-                steps.iter().all(|ms| (100.0..500.0).contains(ms)),
-                "{name}: a tick {worst:.0} ms off the {ANIM_TICK_MS} ms the poses want"
-            );
-        }
-    }
-
-    // A tempo change mid-piece has to bend the grid with it, or everything
-    // after the change drifts off the music it was built to land on.
-    #[test]
-    fn the_grid_follows_a_tempo_change() {
-        // 120 BPM (a 500 ms quarter, so 250 ms ticks) for 4 s, then half speed
-        let tempo = vec![(0.0, 500_000.0), (4.0, 1_000_000.0)];
-        let grid = tick_grid(&tempo, 8.0);
-        let step = |t: f32| {
-            let i = grid.partition_point(|&g| g <= t).max(1);
-            (grid[i] - grid[i - 1]) * 1000.0
-        };
-        assert!((step(1.0) - 250.0).abs() < 1.0, "fast half: {} ms", step(1.0));
-        assert!((step(6.0) - 250.0).abs() < 1.0, "slow half subdivides further: {} ms", step(6.0));
     }
 
     // The packing the multimedia API is handed: status in the low byte, then
@@ -1454,21 +1301,10 @@ mod tests {
         }
     }
 
-    // The volume ring has to visit every step and come home, and the steps must
-    // actually differ -- a table where two rows scale the same is a key press
-    // that appears to do nothing.
     #[test]
-    fn volume_cycles_through_distinct_steps() {
-        let start = volume();
-        let mut v = Volume::Quiet;
-        let mut seen = Vec::new();
-        for _ in 0..Volume::ALL.len() {
-            seen.push(v);
-            v = v.next();
-        }
-        assert_eq!(v, Volume::Quiet, "the ring closes");
-        for q in Volume::ALL {
-            assert!(seen.contains(&q), "{} is reachable", q.label());
+    fn volume_steps_are_distinct() {
+        for step in Volume::ALL {
+            assert_eq!(Volume::from_idx(step.idx()), step);
         }
         let mut amps: Vec<f32> = Volume::ALL.iter().map(|v| v.amp()).collect();
         amps.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -1477,7 +1313,6 @@ mod tests {
             amps.windows(2).all(|w| w[1] / w[0] > 1.5),
             "the steps are audibly apart, got {amps:?}"
         );
-        set_volume(start);
     }
 
     /// CC 7 as decibels, the way the MIDI spec defines it. The whole point of

@@ -145,9 +145,8 @@ fn write_rows(out: &mut BufWriter<File>, rows: &[i8]) -> Result<()> {
 /// head's own forwards, which are minutes of nothing against the encoder's
 /// hours, and it buys the whole of the stage's watchability.
 ///
-/// `mask` is the viewport's graph, and it is `None` whenever there is nobody to
-/// draw for (a piped run) or the bundle predates it. It feeds `viz` and nothing
-/// else -- the cache this writes is byte-identical either way.
+/// The GUI supplies a preview worker. The cache and head receive the same
+/// rows whether a preview is open or not.
 ///
 /// `plan` is the auto-crop segment plan (`autocrop::Plan::segments`): the
 /// decode runs through `SegmentedDecoder`, one pipe per rect, switched on the
@@ -157,7 +156,7 @@ fn write_rows(out: &mut BufWriter<File>, rows: &[i8]) -> Result<()> {
 pub fn encode(
     video: &Path,
     sess: &mut Session,
-    mask: Option<Session>,
+    view: Option<&Viewport>,
     man: &Manifest,
     dst: &Path,
     n_frames_hint: u64,
@@ -188,7 +187,6 @@ pub fn encode(
     let segs = plan.unwrap_or_else(|| vec![(0, None)]);
     let dec =
         crate::ffmpeg::SegmentedDecoder::open(video, res, res, man.grid_fps, max_s, segs)?;
-    let view = Viewport::spawn(mask, man.dim, man.grid);
 
     let frame_bytes = res * res * 3;
     let mut x: Vec<u8> = Vec::with_capacity((man.clip_len / 2) * 2 * frame_bytes);
@@ -246,10 +244,10 @@ pub fn encode(
                 if rows_written == 0 {
                     assert_signal(&slab)?;
                 }
-                // the window's middle row and the frame it was computed from,
-                // so the two panels are the same instant of film
-                view.publish(&slab[(group / 2) * row_bytes..(group / 2 + 1) * row_bytes]);
-                crate::viz::publish_frame(win[group / 2], res, res, man.grid);
+                if let Some(view) = view {
+                    view.publish(&slab[(group / 2) * row_bytes..(group / 2 + 1) * row_bytes]);
+                    crate::viz::publish_frame(win[group / 2], res, res, man.grid);
+                }
                 write_rows(&mut out, &slab)?;
                 heads.push(&slab)?;
                 rows_written += group;

@@ -95,6 +95,9 @@ impl Cache {
         let dir = root.join(key);
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("could not create the cache dir {}", dir.display()))?;
+        if let Some(n) = video.file_name() {
+            set_name(&dir, &n.to_string_lossy());
+        }
         Ok(Self { dir })
     }
 
@@ -184,6 +187,27 @@ impl Cache {
     }
 }
 
+/// What the video of a cache directory is called. The directory goes by what is
+/// IN the video, and somebody who is asked whether it can go knows only the name.
+#[derive(Serialize, Deserialize)]
+struct NameFile {
+    name: String,
+}
+
+pub fn name_of(dir: &Path) -> Option<String> {
+    let f: NameFile = serde_json::from_slice(&std::fs::read(dir.join("video.json")).ok()?).ok()?;
+    Some(f.name)
+}
+
+/// Best effort: a draft does not depend on it.
+pub fn set_name(dir: &Path, name: &str) {
+    if name_of(dir).as_deref() != Some(name) {
+        if let Ok(b) = serde_json::to_vec(&NameFile { name: name.to_string() }) {
+            let _ = std::fs::write(dir.join("video.json"), b);
+        }
+    }
+}
+
 /// A cheap, stable identity for a source file: its size, and the head and tail
 /// of its bytes. Hashing a 40 GB video in full would cost more than the draft.
 ///
@@ -269,6 +293,21 @@ mod tests {
             c.valid_latents(&man, None, &norm, 1.0, 3_600_000).is_none(),
             "a full run took a two-minute cache for the whole video"
         );
+    }
+
+    /// A directory says whose it is, by the name the video has now.
+    #[test]
+    fn a_cache_dir_knows_the_name_of_its_video() {
+        let root = std::env::temp_dir().join(format!("goblin_cache_name_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.mp4"), root.join("b \u{fc}.mp4"));
+        std::fs::write(&a, "a video").unwrap();
+        let dir = Cache::open(&root, &a, None).unwrap().dir;
+        assert_eq!(name_of(&dir).as_deref(), Some("a.mp4"));
+        std::fs::rename(&a, &b).unwrap();
+        assert_eq!(Cache::open(&root, &b, None).unwrap().dir, dir);
+        assert_eq!(name_of(&dir).as_deref(), Some("b \u{fc}.mp4"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Zero rows agree with a zero-byte file forever, so the size check alone

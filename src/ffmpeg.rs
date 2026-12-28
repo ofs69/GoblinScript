@@ -28,33 +28,36 @@ const SEEK_GUARD_S: f64 = 0.001;
 pub const DECODE_REV: u32 = 1;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 use crate::bundle::Transcode;
 
-pub fn have_tools() -> Result<()> {
+/// Check both executables and keep the version for the startup report.
+pub fn have_tools() -> Result<Option<String>> {
+    let mut version = None;
     for tool in ["ffmpeg", "ffprobe"] {
-        Command::new(tool)
+        let out = crate::proc::command(tool)
             .arg("-version")
-            .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .output()
             .with_context(|| {
                 format!(
                     "{tool} is not on PATH -- the goblins need ffmpeg. Install it with:\n  \
                      winget install --id Gyan.FFmpeg\nthen open a new terminal and try again"
                 )
             })?;
+        if tool == "ffmpeg" {
+            version = parse_version(&out.stdout);
+        }
     }
-    Ok(())
+    Ok(version)
 }
 
 /// ffmpeg's version as a short string ("7.1"), for the startup report. Purely
 /// informational: `None` on anything unexpected, and no caller treats that as
 /// an error -- `have_tools` is what decides whether ffmpeg is usable.
-pub fn version() -> Option<String> {
-    let out = Command::new("ffmpeg").arg("-version").output().ok()?;
-    let first = String::from_utf8_lossy(&out.stdout);
+fn parse_version(stdout: &[u8]) -> Option<String> {
+    let first = String::from_utf8_lossy(stdout);
     // "ffmpeg version 7.1-full_build-www.gyan.dev Copyright (c) ..." on a
     // release build, "ffmpeg version 2025-06-11-git-abc123 ..." on a git one
     let v = first.lines().next()?.split_whitespace().nth(2)?;
@@ -77,7 +80,7 @@ pub fn version() -> Option<String> {
 /// clip this runs on is square-pixel by construction (the transcode's `scale`
 /// writes no SAR), so these dims ARE the displayed aspect.
 pub fn dims(path: &Path) -> Result<(usize, usize)> {
-    let out = Command::new("ffprobe")
+    let out = crate::proc::command("ffprobe")
         .args([
             "-v",
             "error",
@@ -94,8 +97,8 @@ pub fn dims(path: &Path) -> Result<(usize, usize)> {
     if !out.status.success() {
         bail!("ffprobe could not read the video's dimensions");
     }
-    first_dims(&String::from_utf8_lossy(&out.stdout))
-        .context("ffprobe reported no video dimensions")
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    picture(&report).map(|(_, dims)| dims).context("ffprobe reported no video dimensions")
 }
 
 /// The first stream in an ffprobe report that actually has a picture size.
@@ -106,13 +109,52 @@ pub fn dims(path: &Path) -> Result<(usize, usize)> {
 /// the answer is the first entry with dimensions, not the only one. Streams
 /// that carry no picture (a timecode or data member listed alongside) have no
 /// width at all and are skipped for the same reason.
-fn first_dims(report: &str) -> Option<(usize, usize)> {
-    let v: serde_json::Value = serde_json::from_str(report).ok()?;
-    v["streams"].as_array()?.iter().find_map(|s| {
+fn picture(report: &serde_json::Value) -> Option<(&serde_json::Value, (usize, usize))> {
+    report["streams"].as_array()?.iter().find_map(|s| {
         let w = s["width"].as_u64()? as usize;
         let h = s["height"].as_u64()? as usize;
-        (w > 0 && h > 0).then_some((w, h))
+        (w > 0 && h > 0).then_some((s, (w, h)))
     })
+}
+
+/// One snapshot per normalize. Keep the untrimmed container duration separate
+/// from the progress budget, which may be clipped by VR or --minutes.
+#[derive(Debug)]
+pub struct Source {
+    pub path: std::path::PathBuf,
+    pub duration_ms: f64,
+    pub dims: Option<(usize, usize)>,
+    surface: Option<&'static str>,
+}
+
+impl Source {
+    pub fn probe(path: &Path) -> Result<Self> {
+        let out = crate::proc::command("ffprobe")
+            .args([
+                "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "stream=width,height,pix_fmt:format=duration", "-of", "json",
+            ])
+            .arg(path)
+            .output()
+            .context("ffprobe failed to run")?;
+        if !out.status.success() {
+            bail!("ffprobe could not read the video");
+        }
+        Self::parse(path, &serde_json::from_slice(&out.stdout)?)
+    }
+
+    fn parse(path: &Path, report: &serde_json::Value) -> Result<Self> {
+        let duration = report["format"]["duration"].as_str().unwrap_or("");
+        let secs: f64 = duration.parse()
+            .with_context(|| format!("ffprobe returned no duration ({duration:?})"))?;
+        let video = picture(report);
+        Ok(Self {
+            path: path.into(),
+            duration_ms: secs * 1000.0,
+            dims: video.map(|(_, dims)| dims),
+            surface: video.and_then(|(s, _)| surface_fmt(s["pix_fmt"].as_str()?)),
+        })
+    }
 }
 
 /// The semi-planar format a hardware decode of this source lands in: `p010le`
@@ -139,24 +181,12 @@ fn first_dims(report: &str) -> Option<(usize, usize)> {
 ///
 /// The depth comes off `pix_fmt` rather than `bits_per_raw_sample`, which a
 /// 10-bit HEVC stream commonly reports as `N/A`.
-fn surface_fmt(path: &Path) -> Option<&'static str> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=pix_fmt",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let fmt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!fmt.is_empty()).then(|| if deep_pix_fmt(&fmt) { "p010le" } else { "nv12" })
+fn surface_fmt(fmt: &str) -> Option<&'static str> {
+    match fmt {
+        "" | "unknown" | "N/A" => None,
+        _ if deep_pix_fmt(fmt) => Some("p010le"),
+        _ => Some("nv12"),
+    }
 }
 
 /// Does this `pix_fmt` carry more than 8 bits a component?
@@ -175,95 +205,7 @@ fn deep_pix_fmt(fmt: &str) -> bool {
 
 /// Duration in milliseconds, via ffprobe.
 pub fn duration_ms(path: &Path) -> Result<f64> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(path)
-        .output()
-        .context("ffprobe failed to run")?;
-    if !out.status.success() {
-        bail!("ffprobe could not read the video");
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let secs: f64 = s
-        .trim()
-        .parse()
-        .with_context(|| format!("ffprobe returned no duration ({:?})", s.trim()))?;
-    Ok(secs * 1000.0)
-}
-
-/// Can a browser's `<video>` element play this file as-is? Decides whether the
-/// review page streams the ORIGINAL (full quality) or the cache's normalized
-/// copy (H.264+AAC MP4 -- plays everywhere, but 480p). Anything that stops the
-/// probe -- ffprobe failing, unparseable output -- answers `false`: the
-/// fallback always exists, an error page never has to.
-pub fn browser_playable(path: &Path) -> bool {
-    let out = match Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=format_name",
-            "-show_entries",
-            "stream=codec_type,codec_name",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return false,
-    };
-    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let container = v["format"]["format_name"].as_str().unwrap_or("");
-    let codec_of = |kind: &str| -> Option<String> {
-        v["streams"].as_array()?.iter().find_map(|s| {
-            (s["codec_type"].as_str() == Some(kind))
-                .then(|| s["codec_name"].as_str().unwrap_or("").to_string())
-        })
-    };
-    let vcodec = match codec_of("video") {
-        Some(c) => c,
-        None => return false,
-    };
-    playable(container, &vcodec, codec_of("audio").as_deref())
-}
-
-/// The conservative every-browser whitelist. Notably OUT: HEVC (hardware- and
-/// browser-dependent) and H.264 inside matroska (Chrome demuxes it, Firefox
-/// refuses). A miss only costs quality -- the review falls back to the
-/// normalized copy.
-fn playable(container: &str, vcodec: &str, acodec: Option<&str>) -> bool {
-    // ffprobe reports the demuxer's alias list: "mov,mp4,m4a,3gp,3g2,mj2" for
-    // every MP4-family file, and "matroska,webm" for BOTH .mkv and .webm --
-    // the container can't tell them apart, the codec subset can: a matroska
-    // file restricted to the WebM codecs IS a WebM to a browser.
-    let c: Vec<&str> = container.split(',').collect();
-    if c.contains(&"mp4") {
-        matches!(vcodec, "h264" | "vp9" | "av1")
-            && match acodec {
-                None => true,
-                Some(a) => matches!(a, "aac" | "mp3" | "opus" | "flac"),
-            }
-    } else if c.contains(&"webm") {
-        matches!(vcodec, "vp8" | "vp9" | "av1")
-            && match acodec {
-                None => true,
-                Some(a) => matches!(a, "opus" | "vorbis"),
-            }
-    } else {
-        false
-    }
+    Ok(Source::probe(path)?.duration_ms)
 }
 
 /// Who decodes the source during normalize.
@@ -285,7 +227,7 @@ fn playable(container: &str, vcodec: &str, acodec: Option<&str>) -> bool {
 /// Vulkan and 31s through DXVA2, against 44s in software.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum HwAccel {
-    /// Time both on the source itself, and decode whichever way is quicker.
+    /// Use software on short clips. On longer ones, time both paths on the source.
     Auto,
     /// Use the card wherever one will take the source.
     On,
@@ -294,9 +236,7 @@ pub enum HwAccel {
 }
 
 impl HwAccel {
-    /// Is the card offered to this source at all? `Auto` says yes to every
-    /// source and lets `hw_pays` settle it on the source's own numbers, so
-    /// there is nothing here for the KIND of source to decide.
+    /// Off never opens a device, even for the timing pass.
     pub fn offered(self) -> bool {
         !matches!(self, HwAccel::Off)
     }
@@ -328,107 +268,142 @@ impl HwAccel {
 /// the backend where the format belongs fails the filter graph, not the
 /// device -- which reads as "this card cannot do it" when the card is fine.
 const HW_BACKENDS: &[(&str, &str)] = &[
+    #[cfg(windows)]
     ("d3d11va", "d3d11"),
     ("vaapi", "vaapi"),
     ("vulkan", "vulkan"),
+    #[cfg(windows)]
     ("dxva2", "dxva2_vld"),
 ];
 
-/// Which backend this machine can actually decode with, decided once and kept
-/// for the life of the process.
-///
-/// It is decided by DOING it: one frame of a real source, downloaded the way
-/// the normalize downloads. Nothing short of that is an answer -- a backend
-/// ffmpeg lists is a backend it was BUILT with, which says nothing about the
-/// card in the machine, and a device that opens can still refuse the codec.
-///
-/// One pass costs a machine with no usable card about a second per backend,
-/// once, against a normalize measured in minutes. A machine that has one
-/// usually answers on the first.
-fn hw_backend(src: &Path, surface: &str) -> Option<&'static (&'static str, &'static str)> {
-    static CHOSEN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let i = CHOSEN.get_or_init(|| {
-        HW_BACKENDS.iter().position(|(hw, fmt)| {
-            Command::new("ffmpeg")
-                .args(["-v", "error", "-nostdin", "-hwaccel", hw, "-hwaccel_output_format", fmt])
-                .arg("-i")
-                .arg(src)
-                .args(["-map", "0:v:0", "-frames:v", "1"])
-                .args(["-vf", &format!("hwdownload,format={surface}")])
-                .args(["-f", "null", "-"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-    });
-    i.map(|i| &HW_BACKENDS[i])
+type Backend = (&'static str, &'static str);
+
+// For short clips even a correct decision can cost more than it saves.
+// Measure a fixed number of *output* frames, after the pipeline has filled.
+const AUTO_MIN_MS: f64 = 30_000.0;
+const WARMUP: usize = 8;
+const SAMPLE: usize = 32;
+const RACE_MARGIN: f64 = 0.9;
+const RACE_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+fn hw_input(cmd: &mut std::process::Command, (backend, fmt): Backend) {
+    cmd.args(["-hwaccel", backend, "-hwaccel_output_format", fmt]);
 }
 
-/// How many frames the race decodes, and again at twice this, per side.
-const RACE_FRAMES: u32 = 32;
+/// Measure the same graph as the transcode, through the final pixel format.
+/// At the very end take a 2x2 view (six bytes) as a cheap frame counter.
+/// Flushing each packet gives us two timestamps from ONE process, so device
+/// initialization, seeking and startup do not decide the steady-state race.
+fn measure(
+    src: &Source,
+    spec: &Transcode,
+    vr: Option<&crate::vr::Config>,
+    seek: f64,
+    hw: Option<Backend>,
+    deadline: std::time::Instant,
+) -> Option<std::time::Duration> {
+    use std::time::{Duration, Instant};
+    if Instant::now() >= deadline || crate::cancel::requested() {
+        return None;
+    }
+    let mut cmd = crate::proc::command("ffmpeg");
+    // Only the discarded timing sample can start on the preceding keyframe.
+    // Keep its timestamps so FFmpeg doesn't drop the preroll as negative
+    // time. The actual transcode and all analysis seeks stay frame-exact.
+    cmd.args(["-v", "error", "-nostdin", "-ss", &format!("{seek:.3}")])
+        .args(["-noaccurate_seek", "-copyts"]);
+    if let Some(backend) = hw {
+        hw_input(&mut cmd, backend);
+    }
+    let vf = norm_filter(spec, vr, hw.and(src.surface));
+    let mut child = cmd.arg("-i").arg(&src.path)
+        .args(["-map", "0:v:0", "-frames:v", &(WARMUP + SAMPLE).to_string()])
+        .args(["-vf", &format!("{vf},format=yuv420p,crop=2:2:0:0")])
+        // Leave threading at the production defaults. Even a raw encoder
+        // thread limit can constrain the preceding filters in FFmpeg.
+        .args(["-f", "rawvideo", "-flush_packets", "1", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn().ok()?;
+    let mut pipe = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        pipe.read_exact(&mut [0; 6 * WARMUP]).ok()?;
+        let t = Instant::now();
+        pipe.read_exact(&mut [0; 6 * SAMPLE]).ok()?;
+        Some(t.elapsed())
+    });
+    // A bad driver, a very slow seek or a cancel must not strand a worker.
+    while let Ok(None) = child.try_wait() {
+        if crate::cancel::requested() || Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ok = child.wait().is_ok_and(|s| s.success());
+    reader.join().ok().flatten().filter(|_| ok)
+}
 
-/// How much quicker the card has to be before it is worth taking. A tie goes
-/// to the processor: it is the path with nothing under it to go wrong.
-const RACE_MARGIN: f64 = 0.9;
+/// Keep failure local to this source. In particular a failed ten-bit or AV1
+/// decode says nothing about an eight-bit AVC file later in the same batch.
+/// Auto's timing leg is itself the capability test. With forced hardware
+/// the actual transcode tests each candidate, avoiding a second device open.
+fn candidates(
+    dial: HwAccel,
+    src: &Source,
+    vr: Option<&crate::vr::Config>,
+    mut sample: impl FnMut(f64, Option<Backend>) -> Option<std::time::Duration>,
+) -> &'static [Backend] {
+    if !dial.offered() || src.surface.is_none() {
+        return &[];
+    }
+    if !dial.must_pay() {
+        return HW_BACKENDS;
+    }
+    let dur = src.duration_ms;
+    let (a, b) = vr.map_or((0.0, dur), |v| v.range(dur));
+    if b - a < AUTO_MIN_MS {
+        return &[];
+    }
+    let seek = (a + (b - a) * 0.1) / 1000.0;
+    // No CPU trial is needed if every device declines the source.
+    for (i, &backend) in HW_BACKENDS.iter().enumerate() {
+        if crate::cancel::requested() {
+            break;
+        }
+        if let Some(card) = sample(seek, Some(backend)) {
+            let Some(cpu) = sample(seek, None) else { return &[] };
+            if card.as_secs_f64() < cpu.as_secs_f64() * RACE_MARGIN {
+                return &HW_BACKENDS[i..=i];
+            }
+            break;
+        }
+    }
+    &[]
+}
 
-/// Does the card actually PAY for this source?
-///
-/// It is not a question resolution answers, and not one VR answers either.
-/// The card removes the decode and adds a bus trip, so it wins exactly when
-/// the decode it removes costs more than the trip it adds -- and both sides of
-/// that depend on the source. A real 8K HEVC panorama decodes so expensively
-/// that the trip is cheap by comparison and the card wins by a third. An
-/// ordinary H.264 clip decodes almost for free, and the same trip is then the
-/// whole cost: measured on 4K H.264, the card is three times SLOWER.
-///
-/// So the source is asked, not guessed at. Each side decodes `RACE_FRAMES` and
-/// then twice that, and the two are subtracted -- what is left is the marginal
-/// cost of the frames themselves, with process start-up and device set-up
-/// cancelled out of both. That subtraction is the point: those fixed costs are
-/// paid once against a normalize measured in minutes, so a race that counted
-/// them would talk the card out of sources it wins comfortably.
-///
-/// The race starts a tenth of the way in. The head of a video is the one place
-/// its frames are not typical of it -- a still cover frame decodes at any speed
-/// at all, on either side.
-fn hw_pays(src: &Path, surface: &str, backend: &(&str, &str)) -> bool {
-    let seek = duration_ms(src).map(|d| d / 10.0 / 1000.0).unwrap_or(0.0);
-    let run = |hw: bool, frames: u32| -> Option<std::time::Duration> {
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-v", "error", "-nostdin"]);
-        if seek > 1.0 {
-            cmd.args(["-ss", &format!("{seek:.3}")]);
+fn with_fallback(
+    choices: &[Backend],
+    mut run: impl FnMut(Option<Backend>, &mut bool) -> Result<()>,
+) -> Result<()> {
+    for &backend in choices {
+        crate::cancel::check()?;
+        let mut started = false;
+        match run(Some(backend), &mut started) {
+            Ok(()) => return Ok(()),
+            Err(e) if crate::cancel::is_cancel(&e) => return Err(e),
+            // Don't repeat a long failed encode once per device.
+            Err(_) if started => break,
+            Err(_) => continue,
         }
-        if hw {
-            cmd.args(["-hwaccel", backend.0, "-hwaccel_output_format", backend.1]);
-        }
-        cmd.arg("-i").arg(src);
-        cmd.args(["-map", "0:v:0", "-frames:v", &frames.to_string()]);
-        if hw {
-            cmd.args(["-vf", &format!("hwdownload,format={surface}")]);
-        }
-        cmd.args(["-f", "null", "-"]);
-        let t = std::time::Instant::now();
-        let ok = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        ok.then(|| t.elapsed())
-    };
-    // The card's leg runs first at each size. A cold file cache would otherwise
-    // land entirely on whichever side went first and decide the race by itself.
-    let marginal = |hw: bool| -> Option<f64> {
-        let short = run(hw, RACE_FRAMES)?;
-        let long = run(hw, RACE_FRAMES * 2)?;
-        Some((long.as_secs_f64() - short.as_secs_f64()).max(0.0))
-    };
-    let (Some(card), Some(cpu)) = (marginal(true), marginal(false)) else {
-        return false;
-    };
-    // A source so cheap that neither leg measures anything has nothing to win.
-    cpu > 0.0 && card < cpu * RACE_MARGIN
+    }
+    crate::cancel::check()?;
+    let result = run(None, &mut false);
+    if choices.is_empty() {
+        result
+    } else {
+        result.context("the source would not decode, with or without the graphics card")
+    }
 }
 
 /// Normalize a source video into the encode spec the model was trained on.
@@ -444,7 +419,7 @@ fn hw_pays(src: &Path, surface: &str, backend: &(&str, &str)) -> bool {
 /// is the output timeline's length -- for a trimmed VR source that is the
 /// RANGE, not the whole video.
 pub fn transcode(
-    src: &Path,
+    src: &Source,
     dst: &Path,
     spec: &Transcode,
     total_ms: f64,
@@ -453,37 +428,17 @@ pub fn transcode(
     mut on_progress: impl FnMut(f64),
 ) -> Result<()> {
     let part = dst.with_extension("part.mp4");
-    // Asking is only ever an ATTEMPT. `hw_backend` has already decoded a frame
-    // through whichever backend it names, so the common refusals -- no card,
-    // no driver, a codec the card will not take -- are behind us; what is left
-    // is a card that takes the frame and then gives up somewhere in the middle
-    // of a long source. That retries in software before it becomes an error
-    // (the same fallback `vr_project.py`'s renderer runs for the same reason),
-    // and `norm_filter` is what makes the retry free: whichever decoder ends
-    // up running, the file it writes is the same file.
-    //
-    // The card is offered only when the SOURCE's depth is readable, because
-    // `hwdownload` has to be named a format and there is nothing safe to guess.
-    // Then a backend has to exist for it, and on `auto` it has to be quicker
-    // than the processor on this very source -- which is a question only the
-    // source can answer, so it is asked rather than assumed.
-    let dial = hw;
-    let hw = dial
-        .offered()
-        .then(|| surface_fmt(src))
-        .flatten()
-        .filter(|surface| match hw_backend(src, surface) {
-            Some(backend) => !dial.must_pay() || hw_pays(src, surface, backend),
-            None => false,
-        });
-    match run_transcode(src, &part, spec, total_ms, vr, hw, &mut on_progress) {
-        Ok(()) => {}
-        Err(e) if hw.is_some() && !crate::cancel::is_cancel(&e) => {
-            run_transcode(src, &part, spec, total_ms, vr, None, &mut on_progress)
-                .context("the source would not decode, with or without the graphics card")?;
-        }
-        Err(e) => return Err(e),
-    }
+    crate::cancel::check()?;
+    let deadline = std::time::Instant::now() + RACE_LIMIT;
+    let choices = candidates(hw, src, vr, |seek, backend| {
+        measure(src, spec, vr, seek, backend, deadline)
+    });
+    with_fallback(choices, |backend, started| {
+        run_transcode(src, &part, spec, total_ms, vr, backend, &mut |f| {
+            *started = true;
+            on_progress(f);
+        })
+    })?;
     // rename last: a half-written file must never look like a finished one to
     // the next run's cache check
     std::fs::rename(&part, dst).context("could not finalize the transcode")?;
@@ -526,11 +481,22 @@ fn norm_filter(spec: &Transcode, vr: Option<&crate::vr::Config>, hw: Option<&str
     let mut vf = format!("fps={}", spec.fps);
     if let Some(surface) = hw {
         vf.push_str(&format!(",hwdownload,format={surface}"));
+        // Both surfaces have the same 4:2:0 alignment as the planar pin.
+        // A top-left eye is a view, so only unpack that half. Software
+        // sources may have other subsampling and keep their original order.
+        if let Some(crop) = vr.and_then(crate::vr::Config::crop_expr) {
+            vf.push(',');
+            vf.push_str(crop);
+        }
     }
     vf.push_str(",format=yuv420p|yuv420p10le");
     if let Some(v) = vr {
         vf.push(',');
-        vf.push_str(&v.filter_prefix(spec.height));
+        if hw.is_some() {
+            vf.push_str(&v.projection_filter(spec.height));
+        } else {
+            vf.push_str(&v.filter_prefix(spec.height));
+        }
     }
     vf.push_str(&format!(",scale=-2:{}:flags=bicubic", spec.height));
     vf
@@ -539,23 +505,23 @@ fn norm_filter(spec: &Transcode, vr: Option<&crate::vr::Config>, hw: Option<&str
 /// One ffmpeg attempt, writing `part`. Split out so a hardware-decode failure
 /// can be retried in software without duplicating the command.
 fn run_transcode(
-    src: &Path,
+    src: &Source,
     part: &Path,
     spec: &Transcode,
     total_ms: f64,
     vr: Option<&crate::vr::Config>,
-    hw: Option<&str>,
+    hw: Option<Backend>,
     on_progress: &mut impl FnMut(f64),
 ) -> Result<()> {
-    let vf = norm_filter(spec, vr, hw);
+    let vf = norm_filter(spec, vr, hw.and(src.surface));
     let gop = (spec.fps * 2.0).round().max(1.0) as i64;
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::proc::command("ffmpeg");
     cmd.args(["-y", "-nostdin", "-loglevel", "error"]);
     // Input options, before -i: a VR range trim seeks the SOURCE (frame-exact
     // under re-encode), and it falls away entirely on the flat path.
     if let Some(v) = vr {
-        let dur = duration_ms(src).unwrap_or(0.0);
+        let dur = src.duration_ms;
         let (t0, t1) = v.range(dur);
         if t0 > 0.0 || t1 < dur {
             cmd.args(["-ss", &format!("{:.3}", t0 / 1000.0)]);
@@ -569,11 +535,11 @@ fn run_transcode(
     // name: it picks a decoder and then hands every frame straight back, where
     // pinning the frame to the device is what lets the gate drop frames that
     // then never cross the bus.
-    if let Some((backend, fmt)) = hw.and_then(|surface| hw_backend(src, surface)) {
-        cmd.args(["-hwaccel", backend, "-hwaccel_output_format", fmt]);
+    if let Some(backend) = hw {
+        hw_input(&mut cmd, backend);
     }
     cmd.arg("-i")
-        .arg(src)
+        .arg(&src.path)
         .args(["-map", "0:v:0", "-map", "0:a:0?"]);
     cmd.args(["-vf", &vf])
         .args(["-c:v", "libx264", "-crf", &spec.crf.to_string()])
@@ -595,8 +561,8 @@ fn run_transcode(
         .spawn()
         .context("could not start ffmpeg")?;
     // ffmpeg's own reason for a failure is on stderr, and it has to reach the
-    // error rather than the console: the console is the picker's again by the
-    // time anyone reads it, and the log is written from the error. Drained on
+    // error rather than the console: the window has no console, and
+    // the log is written from the error. Drained on
     // its own thread because the loop below is blocked on stdout -- a source
     // that complains on every frame fills the pipe and stalls ffmpeg. Read as
     // bytes, not `lines()`: a source path in the console's code page is not
@@ -733,7 +699,7 @@ impl Decoder {
         start_frame: usize,
         filter: Option<&str>,
     ) -> Result<Self> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = crate::proc::command("ffmpeg");
         cmd.args(["-v", "error", "-nostdin"]);
         if start_frame > 0 {
             let ss = start_frame as f64 / fps - SEEK_GUARD_S;
@@ -908,17 +874,48 @@ impl SegmentedDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{deep_pix_fmt, ffmpeg_failure, first_dims, norm_filter, playable, strip_addr, surface_fmt, HW_BACKENDS, Decoder, HwAccel, SegmentedDecoder};
+    use super::{deep_pix_fmt, ffmpeg_failure, Source, norm_filter, strip_addr, HW_BACKENDS, Decoder, HwAccel, SegmentedDecoder};
     use crate::bundle::Transcode;
     use std::path::{Path, PathBuf};
 
-    const MP4: &str = "mov,mp4,m4a,3gp,3g2,mj2";
-    const MKV: &str = "matroska,webm";
+    fn first_dims(report: &str) -> Option<(usize, usize)> {
+        super::picture(&serde_json::from_str(report).ok()?).map(|(_, dims)| dims)
+    }
 
     #[test]
     fn dims_read_the_one_video_stream() {
         let r = r#"{"streams":[{"width":1920,"height":1080}]}"#;
         assert_eq!(first_dims(r), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn source_uses_container_time_and_the_first_picture_for_both_size_and_depth() {
+        let report = serde_json::json!({
+            "format": {"duration": "14.125"},
+            "streams": [
+                {"codec_type": "data"},
+                {"width": 7680, "height": 3840, "pix_fmt": "yuv420p10le", "duration": "3"},
+                {"width": 1280, "height": 720, "pix_fmt": "yuv420p"}
+            ]
+        });
+        let src = Source::parse(Path::new("clip"), &report).unwrap();
+        assert_eq!(src.duration_ms, 14125.0);
+        assert_eq!(src.dims, Some((7680, 3840)));
+        assert_eq!(src.surface, Some("p010le"));
+    }
+
+    #[test]
+    fn missing_depth_declines_hardware_and_missing_time_still_fails() {
+        let mut report = serde_json::json!({
+            "format": {"duration": "0.75"},
+            "streams": [{"width": 640, "height": 360}]
+        });
+        let path = Path::new("clip");
+        assert_eq!(Source::parse(path, &report).unwrap().surface, None);
+        report["streams"][0]["pix_fmt"] = "unknown".into();
+        assert_eq!(Source::parse(path, &report).unwrap().surface, None);
+        report["format"]["duration"] = "N/A".into();
+        assert!(Source::parse(path, &report).is_err());
     }
 
     fn spec() -> Transcode {
@@ -1028,7 +1025,7 @@ mod tests {
     #[test]
     fn a_deep_source_stays_deep_until_the_encoder() {
         let f = norm_filter(&spec(), Some(&crate::vr::Config::default()), Some("p010le"));
-        assert!(f.starts_with("fps=30,hwdownload,format=p010le,format=yuv420p|yuv420p10le,"), "{f}");
+        assert!(f.starts_with("fps=30,hwdownload,format=p010le,crop=iw/2:ih:0:0,format=yuv420p|yuv420p10le,"), "{f}");
         let v360 = f.find("v360=").expect("flattened");
         assert!(!f[..v360].contains(",format=yuv420p,"), "depth dropped before the projection: {f}");
     }
@@ -1041,7 +1038,7 @@ mod tests {
     fn an_unreadable_source_declines_the_card() {
         let missing = std::env::temp_dir()
             .join(format!("gs_no_such_source_{}.mp4", std::process::id()));
-        assert_eq!(surface_fmt(&missing), None);
+        assert!(Source::probe(&missing).is_err());
     }
 
     /// Every backend is one the OPERATING SYSTEM offers, reaching whatever
@@ -1058,8 +1055,13 @@ mod tests {
             assert!(!fmt.is_empty());
         }
         let fmt_of = |b: &str| HW_BACKENDS.iter().find(|(x, _)| *x == b).unwrap().1;
-        assert_eq!(fmt_of("d3d11va"), "d3d11");
-        assert_eq!(fmt_of("dxva2"), "dxva2_vld");
+        assert_eq!(fmt_of("vaapi"), "vaapi");
+        assert_eq!(fmt_of("vulkan"), "vulkan");
+        #[cfg(windows)]
+        {
+            assert_eq!(fmt_of("d3d11va"), "d3d11");
+            assert_eq!(fmt_of("dxva2"), "dxva2_vld");
+        }
     }
 
     /// The depth is the number BEHIND the layout, not a number anywhere in
@@ -1095,15 +1097,147 @@ mod tests {
         }
     }
 
-    /// The dial, spelled out. `auto` and `on` both offer the card to every
-    /// source -- the KIND of source decides nothing here, because whether the
-    /// card pays is a property of the source's own frames. What separates them
-    /// is who has to prove it: `auto` times the source, `on` skips the timing.
+    #[test]
+    fn hardware_unpacks_only_the_selected_eye_at_its_original_depth() {
+        let pin = "format=yuv420p|yuv420p10le";
+        for layout in ["sbs", "tb", "mono"] {
+            let cfg = crate::vr::Config { layout: layout.into(), ..Default::default() };
+            let crop = cfg.crop_expr().map(|s| format!("{s},")).unwrap_or_default();
+            let project = cfg.projection_filter(480);
+            for surface in ["nv12", "p010le"] {
+                assert_eq!(
+                    norm_filter(&spec(), Some(&cfg), Some(surface)),
+                    format!("fps=30,hwdownload,format={surface},{crop}{pin},{project},scale=-2:480:flags=bicubic"),
+                );
+            }
+            assert_eq!(
+                norm_filter(&spec(), Some(&cfg), None),
+                format!("fps=30,{pin},{crop}{project},scale=-2:480:flags=bicubic"),
+            );
+        }
+    }
+
+    /// Exercise the semi-planar path even on CI without a device. Compare
+    /// every frame after the projection with unpacking the full surface.
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn both_eye_layouts_keep_exact_pixels_when_cropped_before_unpack() {
+        let spec = spec();
+        for surface in ["nv12", "p010le"] {
+            for layout in ["sbs", "tb"] {
+                let cfg = crate::vr::Config { layout: layout.into(), ..Default::default() };
+                let early = norm_filter(&spec, Some(&cfg), Some(surface))
+                    .replace("hwdownload,", "");
+                let late = norm_filter(&spec, Some(&cfg), None)
+                    .replacen("fps=30,", &format!("fps=30,format={surface},"), 1);
+                let render = |vf: &str| {
+                    let out = crate::proc::command("ffmpeg")
+                        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1282x722:r=60:d=0.4"])
+                        .args(["-vf", vf, "-pix_fmt", "yuv420p", "-f", "framehash", "-"])
+                        .output().unwrap();
+                    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                    assert!(out.stdout.len() > 1024);
+                    out.stdout
+                };
+                assert_eq!(render(&early), render(&late), "{layout} {surface}");
+            }
+        }
+    }
+
+    /// Only auto runs timing samples. On may try a device even on a short clip.
     #[test]
     fn the_decode_dial_says_who_gets_asked_and_who_must_earn_it() {
         assert!(HwAccel::Auto.offered() && HwAccel::Auto.must_pay());
         assert!(HwAccel::On.offered() && !HwAccel::On.must_pay());
         assert!(!HwAccel::Off.offered());
+    }
+
+    fn source(secs: u32) -> Source {
+        Source {
+            path: "clip".into(),
+            duration_ms: f64::from(secs) * 1000.0,
+            dims: Some((3840, 2160)),
+            surface: Some("nv12"),
+        }
+    }
+
+    #[test]
+    fn no_race_for_short_trims_overrides_or_unknown_depth() {
+        let short = source(3);
+        let mut long = source(3600);
+        let trim = crate::vr::Config { range_ms: Some([1234.0, 5432.0]), ..Default::default() };
+        let never = |_, _| panic!("unnecessary decoder benchmark");
+        assert!(super::candidates(HwAccel::Auto, &short, None, never).is_empty());
+        assert!(super::candidates(HwAccel::Auto, &long, Some(&trim), never).is_empty());
+        assert!(super::candidates(HwAccel::Off, &long, None, never).is_empty());
+        assert_eq!(super::candidates(HwAccel::On, &short, None, never), HW_BACKENDS);
+        long.surface = None;
+        assert!(super::candidates(HwAccel::On, &long, None, never).is_empty());
+        assert!(super::candidates(HwAccel::Auto, &long, None, never).is_empty());
+    }
+
+    #[test]
+    fn a_mixed_batch_rechecks_capability_and_times_the_trimmed_range() {
+        use std::time::Duration;
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap();
+        let mut deep = source(600);
+        deep.surface = Some("p010le");
+        let trim = crate::vr::Config { range_ms: Some([100_000.0, 200_000.0]), ..Default::default() };
+        let cpu = Duration::from_millis(330);
+        let fast = Duration::from_millis(210);
+        let choose = |src: &Source, supported| {
+            super::candidates(HwAccel::Auto, src, Some(&trim), |seek, hw| {
+                assert_eq!(seek, 110.0);
+                if hw.is_none() { Some(cpu) } else { (hw == supported).then_some(fast) }
+            })
+        };
+        assert!(choose(&deep, None).is_empty());
+        assert!(super::candidates(HwAccel::Auto, &deep, None, |_, hw| {
+            assert!(hw.is_some(), "unneeded software benchmark with no hardware");
+            None
+        }).is_empty());
+        assert_eq!(choose(&source(600), Some(HW_BACKENDS[0])), &HW_BACKENDS[..1]);
+        let last = HW_BACKENDS.len() - 1;
+        assert_eq!(choose(&deep, Some(HW_BACKENDS[last])), &HW_BACKENDS[last..]);
+        assert!(super::candidates(HwAccel::Auto, &deep, None, |_, _| Some(cpu)).is_empty());
+        assert!(super::candidates(HwAccel::Auto, &deep, None, |_, hw| hw.map(|_| fast)).is_empty());
+    }
+
+    #[test]
+    fn try_another_device_only_on_startup_failure_and_never_on_cancel() {
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap();
+        let mut calls = Vec::new();
+        super::with_fallback(HW_BACKENDS, |hw, started| {
+            calls.push(hw);
+            if hw.is_none() {
+                return Ok(());
+            }
+            *started = calls.len() == 2;
+            anyhow::bail!("decoder refused");
+        }).unwrap();
+        assert_eq!(calls, [Some(HW_BACKENDS[0]), Some(HW_BACKENDS[1]), None]);
+        calls.clear();
+        let err = super::with_fallback(HW_BACKENDS, |hw, _| {
+            calls.push(hw);
+            Err(crate::cancel::Cancelled.into())
+        }).unwrap_err();
+        assert!(crate::cancel::is_cancel(&err));
+        assert_eq!(calls, [Some(HW_BACKENDS[0])]);
+    }
+
+    #[test]
+    fn unsupported_hardware_falls_back_once_and_retains_software_failure() {
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap();
+        let mut attempts = 0;
+        let e = super::with_fallback(HW_BACKENDS, |hw, _| {
+            attempts += 1;
+            if hw.is_some() {
+                anyhow::bail!("no device");
+            }
+            anyhow::bail!("bad input");
+        }).unwrap_err();
+        assert_eq!(attempts, HW_BACKENDS.len() + 1);
+        assert_eq!(e.root_cause().to_string(), "bad input");
     }
 
     /// THE timecode case: an MP4 whose video is tied to a tmcd track by a
@@ -1283,7 +1417,11 @@ mod tests {
     // So these engineer the offsets deliberately and measure what comes out.
 
     fn clock_dir() -> PathBuf {
-        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/clock_test");
+        // Concurrent test runs (including WSL) can use different FFmpeg
+        // builds in one checkout. Keep each run's comparisons independent.
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/clock_test")
+            .join(format!("{}-{}", std::env::consts::OS, std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1394,7 +1532,7 @@ mod tests {
             {
                 let norm = dir.join(format!("card_{depth}_{name}.mp4"));
                 let _ = std::fs::remove_file(&norm);
-                super::transcode(&src, &norm, &spec, 4000.0, None, dial, |_| {}).unwrap();
+                super::transcode(&Source::probe(&src).unwrap(), &norm, &spec, 4000.0, None, dial, |_| {}).unwrap();
                 out.push(std::fs::read(&norm).unwrap());
             }
             assert_eq!(
@@ -1407,6 +1545,95 @@ mod tests {
                  it has to land on the file the other two agree on"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "uses real FFprobe, run serially"]
+    fn preflight_keeps_the_duration_of_flat_and_hand_marked_sources() {
+        let src = clock_base();
+        let (duration, flat) = crate::vr_need(&src, &clock_dir(), false, false);
+        assert_eq!(duration, 8000.0);
+        assert!(flat.is_none());
+        let (marked_duration, marked) = crate::vr_need(&src, &clock_dir(), true, false);
+        assert_eq!(marked_duration, duration);
+        assert_eq!(marked.unwrap().clip.dur_ms, duration);
+    }
+
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn helping_with_exposure_preserves_the_median_and_checks_cancellation() {
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap();
+        let src = clock_base();
+        let sample = |help| crate::exposure::probe(&src, 96, 30.0, 240, help, || {});
+        let one = sample(false).unwrap();
+        let two = sample(true).unwrap();
+        assert_eq!((one.median, one.gamma), (two.median, two.gamma));
+        crate::cancel::request();
+        let stopped = crate::exposure::probe(&src, 96, 30.0, 240, true, || {
+            panic!("preparation started after cancellation");
+        });
+        crate::cancel::reset();
+        assert!(crate::cancel::is_cancel(&stopped.err().expect("cancelled")));
+        let stopped = crate::exposure::probe(&src, 96, 30.0, 240, true, || {
+            crate::cancel::request();
+        });
+        crate::cancel::reset();
+        assert!(crate::cancel::is_cancel(&stopped.err().expect("cancelled during setup")));
+    }
+
+    #[test]
+    #[ignore = "uses FFmpeg and the process cancellation flag, run serially"]
+    fn interrupted_normalize_discards_the_part_and_can_restart() {
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap();
+        let src = Source::probe(&clock_base()).unwrap();
+        let norm = clock_dir().join(format!("resume_{}.mp4", std::process::id()));
+        let part = norm.with_extension("part.mp4");
+        let run = |callback: fn(f64)| {
+            super::transcode(&src, &norm, &spec(), src.duration_ms, None, HwAccel::Off, callback)
+        };
+        let result = run(|_| { crate::cancel::request(); });
+        crate::cancel::reset();
+        assert!(crate::cancel::is_cancel(&result.unwrap_err()));
+        assert!(!norm.exists() && !part.exists());
+
+        // A killed process may leave a part behind. It cannot count as a hit.
+        std::fs::write(&part, b"interrupted").unwrap();
+        run(|_| {}).unwrap();
+        assert!(!part.exists());
+        assert_eq!(super::dims(&norm).unwrap().1, spec().height as usize);
+        std::fs::remove_file(norm).unwrap();
+    }
+
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn failed_device_open_recovers_the_software_picture() {
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap();
+        let src = Source::probe(&clock_base()).unwrap();
+        let out = clock_dir().join("fallback.part.mp4");
+        let reference = clock_dir().join("reference.mp4");
+        let mut calls = Vec::new();
+        super::with_fallback(&[("missing_decoder", "missing_format")], |backend, _| {
+            calls.push(backend);
+            super::run_transcode(&src, &out, &spec(), src.duration_ms, None, backend, &mut |_| {})
+        }).unwrap();
+        assert_eq!(calls, [Some(("missing_decoder", "missing_format")), None]);
+        super::transcode(&src, &reference, &spec(), src.duration_ms, None, HwAccel::Off, |_| {}).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(reference).unwrap());
+        std::fs::remove_file(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn a_timing_leg_needs_real_output_frames() {
+        let _lock = crate::cancel::TEST_LOCK.lock().unwrap();
+        let src = Source::probe(&clock_base()).unwrap();
+        let now = std::time::Instant::now();
+        let end = now + super::RACE_LIMIT;
+        assert!(super::measure(&src, &spec(), None, 1.0, None, now).is_none());
+        assert!(super::measure(&src, &spec(), None, 1.0, None, end).is_some());
+        // The last keyframe is one second from EOF, fewer than 40 frames.
+        assert!(super::measure(&src, &spec(), None, 7.9, None, end).is_none());
+        assert!(super::measure(&src, &spec(), None, 1.0, Some(("bogus", "bogus")), end).is_none());
     }
 
     /// A source ffmpeg cannot read fails with ffmpeg's own words in the error,
@@ -1424,6 +1651,7 @@ mod tests {
             crf: 23,
             preset: "veryfast".to_string(),
         };
+        let src = Source { path: src, duration_ms: 1000.0, dims: None, surface: None };
         let e = super::transcode(&src, &norm, &spec, 1000.0, None, HwAccel::Off, |_| {})
             .unwrap_err();
         let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
@@ -1481,7 +1709,7 @@ mod tests {
         ] {
             let norm = dir.join(format!("{name}_norm.mp4"));
             let _ = std::fs::remove_file(&norm);
-            super::transcode(&src, &norm, &spec, 8000.0, None, HwAccel::Off, |_| {}).unwrap();
+            super::transcode(&Source::probe(&src).unwrap(), &norm, &spec, 8000.0, None, HwAccel::Off, |_| {}).unwrap();
             let (a, n) = (luma_series(&src), luma_series(&norm));
             assert!(a.len() > 120 && n.len() > 120, "{name}: decoded nothing to compare");
             let (shift, r) = best_shift(&a, &n, 10);
@@ -1504,29 +1732,5 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "the normalize pass is not clock-neutral:\n  {}", bad.join("\n  "));
-    }
-
-    #[test]
-    fn common_mp4_plays() {
-        assert!(playable(MP4, "h264", Some("aac")));
-        assert!(playable(MP4, "h264", None)); // no audio track is fine
-        assert!(playable(MP4, "av1", Some("opus")));
-    }
-
-    #[test]
-    fn webm_subset_plays_mkv_h264_does_not() {
-        assert!(playable(MKV, "vp9", Some("opus")));
-        // same bytes Chrome would demux -- but Firefox refuses h264/aac in
-        // matroska, and the whitelist is every-browser or fallback
-        assert!(!playable(MKV, "h264", Some("aac")));
-        assert!(!playable(MKV, "vp9", Some("aac")));
-    }
-
-    #[test]
-    fn browser_hostile_codecs_fall_back() {
-        assert!(!playable(MP4, "hevc", Some("aac"))); // hardware-dependent
-        assert!(!playable(MP4, "h264", Some("ac3"))); // silent video otherwise
-        assert!(!playable("avi", "h264", Some("aac")));
-        assert!(!playable("asf", "wmv3", Some("wmav2")));
     }
 }

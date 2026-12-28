@@ -4,8 +4,11 @@
 //! An equirectangular eye is off-distribution for the frozen encoder -- every
 //! clip the model has seen is flat 2D footage -- so a VR source has to become
 //! flat before it becomes latents. That reprojection needs one human decision
-//! (WHERE to point) which no heuristic here is going to make, and a browser is
-//! the only place to make it: it is an aiming task with a picture in it.
+//! (WHERE to point) which no heuristic here is going to make: it is an aiming
+//! task with a picture in it, and the aiming screen (`gui/aim.rs`) is where a
+//! person does it. This module is everything under that screen -- detecting a
+//! VR source, describing an aim, remembering it, and reading the frames to aim
+//! on.
 //!
 //! Two things keep this cheap rather than a second pipeline:
 //!
@@ -14,39 +17,19 @@
 //!   -- ONE ffmpeg pass, no intermediate render. A static aim also means v360
 //!   builds its projection LUT once, so the pass costs about what a flat
 //!   transcode of the same footage costs.
-//! * **The preview is the render.** `projector.js` is one file shared with the
-//!   training-ingest tool (`vr_project.py serve`), embedded here unchanged, and
-//!   it reproduces v360's mapping per pixel. The page projects server-supplied
-//!   eye frames itself, so re-aiming is a redraw rather than a round trip -- and
-//!   V flips to a frame ffmpeg's own v360 produced, the one check that catches
+//! * **The preview is the render.** `projector.rs` reproduces v360's mapping
+//!   per pixel, so re-aiming is a redraw rather than a round trip -- and V
+//!   flips to a frame ffmpeg's own v360 produced, the one check that catches
 //!   the two engines disagreeing.
 //!
 //! A render RANGE is the other half of the step: VR sources run long and the
-//! encoder is the expensive stage, so the page can trim one. The draft then
+//! encoder is the expensive stage, so the aim can trim one. The draft then
 //! runs on the CLIP clock, and the written funscript is shifted back onto the
 //! source clock at the end -- what lands on disk is always for the full video.
 
 use anyhow::{Context, Result};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tiny_http::{Header, Method, Response};
-
-/// Eye width fetched for client-side projection. Matches the page's `PROJ_W`:
-/// one size is ever asked for, so one size is ever cached.
-const PROJ_W: u32 = 1600;
-/// Eye frames held in memory, per session. NSFW frames never touch disk here --
-/// unlike the Python tool, which needs a temp dir to re-encode from.
-const FRAME_CAP: usize = 48;
-
-const BURST_COLS: u32 = 5;
-const BURST_ROWS: u32 = 4;
-const BURST_FPS: f64 = 10.0;
 
 // --------------------------------------------------------------------------
 // the aim
@@ -174,7 +157,7 @@ pub fn flat_aspect_warning(w: u32, h: u32) -> Option<String> {
 
 impl Config {
     /// `v_fov` from `h_fov` and the output aspect (rectilinear), unless pinned.
-    /// The same rule `projector.js` applies before it draws, and
+    /// The same rule `projector.rs` applies before it draws, and
     /// `vr_project.py`'s `auto_v_fov` before it calls v360.
     pub fn auto_v_fov(&self) -> f64 {
         let h = self.h_fov.to_radians();
@@ -187,7 +170,7 @@ impl Config {
     }
 
     /// The ffmpeg crop that isolates the projected eye; `None` = whole frame.
-    fn crop_expr(&self) -> Option<&'static str> {
+    pub(crate) fn crop_expr(&self) -> Option<&'static str> {
         match self.layout.as_str() {
             "sbs" => Some("crop=iw/2:ih:0:0"),
             "tb" => Some("crop=iw:ih/2:0:0"),
@@ -222,15 +205,20 @@ impl Config {
     /// height is the encode spec's, so the projected video lands in exactly the
     /// shape every flat source lands in.
     pub fn filter_prefix(&self, out_h: u32) -> String {
+        let project = self.projection_filter(out_h);
+        match self.crop_expr() {
+            Some(crop) => format!("{crop},{project}"),
+            None => project,
+        }
+    }
+
+    /// Project an already isolated eye, using the same geometry for both
+    /// semi-planar hardware surfaces and software frames.
+    pub(crate) fn projection_filter(&self, out_h: u32) -> String {
         let out_h = out_h.max(2) & !1;
         let out_w = ((out_h as f64 * self.out_w as f64 / self.out_h as f64).round() as u32).max(2)
             & !1;
-        let mut v: Vec<String> = Vec::new();
-        if let Some(c) = self.crop_expr() {
-            v.push(c.to_string());
-        }
-        v.push(self.v360_expr(self.aim.yaw, self.aim.pitch, out_w, out_h));
-        v.join(",")
+        self.v360_expr(self.aim.yaw, self.aim.pitch, out_w, out_h)
     }
 
     /// The effective `[t0, t1]` on the source clock, clamped into the video.
@@ -280,13 +268,6 @@ impl Config {
         ))
     }
 
-    /// Has a human actually aimed this? An untouched sidecar still on the
-    /// default bottom-half aim has not, and drafting it would silently point
-    /// the goblins at whatever happens to be at the default aim.
-    pub fn aimed(&self) -> bool {
-        self.touched
-    }
-
     /// A stable identity for everything about this config that changes the
     /// pixels the encoder sees. Folded into the cache key, so re-aiming a video
     /// gets its own working directory instead of silently reusing a transcode
@@ -327,35 +308,32 @@ pub struct Detected {
     pub why: String,
     pub w: u32,
     pub h: u32,
-    pub dur_ms: f64,
 }
 
 /// Does this look like a VR source, and if so how is it laid out?
 ///
 /// Deliberately recall-biased, and deliberately not the last word: a wrong
-/// guess costs one glance at the prep page (where the layout and projection are
+/// guess costs one glance at the aiming screen (where the layout and projection are
 /// dropdowns and a mistake is instantly visible), while a MISSED VR source
 /// costs a full-length draft of nonsense. Stereo/spherical side data decides it
 /// when the container carries any; dimensions are the fallback, and the common
 /// VR shapes are unmistakable at the sizes VR is shot at.
-pub fn detect(path: &Path) -> Option<Detected> {
+pub fn detect(path: &Path) -> Option<(f64, Option<Detected>)> {
     let (w, h, dur_ms, stereo, spherical) = probe(path)?;
-    classify(w, h, dur_ms, stereo, spherical)
+    Some((dur_ms, classify(w, h, stereo, spherical)))
 }
 
 /// How long the source runs, and whether `detect` reads it as VR -- both off
-/// ONE probe. The picker asks both questions of every video in a folder, and
+/// ONE probe. The window asks both questions of every video in a folder, and
 /// asking them separately would double a listing's ffprobe bill.
 pub fn probe_summary(path: &Path) -> Option<(f64, bool)> {
-    let (w, h, dur_ms, stereo, spherical) = probe(path)?;
-    Some((dur_ms, classify(w, h, dur_ms, stereo, spherical).is_some()))
+    detect(path).map(|(duration, detected)| (duration, detected.is_some()))
 }
 
 /// The verdict on an already-probed source.
 fn classify(
     w: u32,
     h: u32,
-    dur_ms: f64,
     stereo: Option<String>,
     spherical: bool,
 ) -> Option<Detected> {
@@ -397,13 +375,12 @@ fn classify(
         why: format!("{w}x{h}, {why}"),
         w,
         h,
-        dur_ms,
     })
 }
 
 /// `(width, height, duration_ms, stereo3d type, has spherical mapping)`.
 fn probe(path: &Path) -> Option<(u32, u32, f64, Option<String>, bool)> {
-    let out = Command::new("ffprobe")
+    let out = crate::proc::command("ffprobe")
         .args([
             "-v",
             "error",
@@ -475,14 +452,8 @@ pub fn save(path: &Path, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-// --------------------------------------------------------------------------
-// the prep session
-// --------------------------------------------------------------------------
-
-/// One video waiting to be aimed. The whole batch is aimed in ONE session,
-/// before any drafting starts -- the batch loop normalizes the next video while
-/// this one is on the GPU, and it cannot do that for a video whose aim is still
-/// a question.
+/// One video waiting to be aimed.
+#[derive(Clone)]
 pub struct Clip {
     pub name: String,
     pub src: PathBuf,
@@ -493,583 +464,100 @@ pub struct Clip {
     pub src_h: u32,
 }
 
-struct Session {
-    clips: Vec<Clip>,
-    idx: usize,
-    /// Eye frames, keyed by (rounded ms, layout). Held across a clip switch is
-    /// wrong -- a new source means new frames -- so a switch clears it.
-    frames: HashMap<(i64, String), Arc<Vec<u8>>>,
-    order: Vec<(i64, String)>,
+// --------------------------------------------------------------------------
+// frames to aim on
+// --------------------------------------------------------------------------
+
+/// The bounds a hand-set field is held to: `vr_project.py`'s own, so an aim
+/// valid in one tool is valid in the other.
+pub const LENS: (f64, f64) = (120.0, 360.0);
+pub const FOV: (f64, f64) = (10.0, 150.0);
+/// A render range shorter than this is a slip of the hand, not a clip.
+pub const MIN_RANGE_MS: f64 = 1000.0;
+
+/// Widths an eye frame is fetched at: one to aim on, two seconds of them to
+/// watch move, and a row of them to check the whole video by.
+pub const EYE_W: u32 = 1600;
+pub const BURST_W: u32 = 800;
+pub const FILM_W: u32 = 400;
+/// Frames a second in a burst, and how many of them: the two seconds that show
+/// whether the action stays in the viewport while it moves.
+pub const BURST_FPS: f64 = 10.0;
+pub const BURST_N: usize = 20;
+
+/// One eye of the source, as pixels.
+#[derive(Clone)]
+pub struct Eye {
+    pub w: usize,
+    pub h: usize,
+    /// BGRA rows, top first.
+    pub px: Vec<u8>,
 }
 
-impl Session {
-    fn cur(&self) -> &Clip {
-        &self.clips[self.idx]
-    }
-
-    fn take_frame(&mut self, key: &(i64, String)) -> Option<Arc<Vec<u8>>> {
-        self.frames.get(key).cloned()
-    }
-
-    fn put_frame(&mut self, key: (i64, String), data: Arc<Vec<u8>>) {
-        if self.frames.insert(key.clone(), data).is_none() {
-            self.order.push(key);
-        }
-        while self.order.len() > FRAME_CAP {
-            let old = self.order.remove(0);
-            self.frames.remove(&old);
-        }
-    }
-
-    fn drop_frames(&mut self) {
-        self.frames.clear();
-        self.order.clear();
-    }
-}
-
-/// Aim every clip, then hand them back with their configs saved.
-///
-/// Blocks until the user is done (the page's Done button, or Enter/Q/Esc in the
-/// console). Ctrl-C propagates as a cancel, same as everywhere else. `page`
-/// hears the URL once the page is up -- the console prints it, an API
-/// session reports it -- and `open` also opens it in the browser here.
-pub fn prep(clips: Vec<Clip>, open: bool, page: &dyn Fn(&str)) -> Result<Vec<Clip>> {
-    let server = tiny_http::Server::http("127.0.0.1:0")
-        .map_err(|e| anyhow::anyhow!("could not start the prep server: {e}"))?;
-    let port = server
-        .server_addr()
-        .to_ip()
-        .context("prep server has no TCP address")?
-        .port();
-    let url = format!("http://127.0.0.1:{port}/");
-
-    let state = Arc::new(Mutex::new(Session {
-        clips,
-        idx: 0,
-        frames: HashMap::new(),
-        order: Vec::new(),
-    }));
-
-    page(&url);
-    if open {
-        open_browser(&url);
-    }
-
-    let raw = crate::RawMode::enable();
-    loop {
-        crate::cancel::check()?;
-        // Console side: Enter/Q/Esc finish, same as the page's Done. No console
-        // (a piped run) means the page's button is the only finish, which is
-        // exactly right there.
-        while raw.on() && event::poll(Duration::ZERO)? {
-            let k = match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => k,
-                _ => continue,
-            };
-            match k.code {
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
-                    return finish(state);
-                }
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    crate::cancel::request();
-                    crate::cancel::check()?;
-                }
-                _ => {}
-            }
-        }
-        let req = match server.recv_timeout(Duration::from_millis(50))? {
-            Some(r) => r,
-            None => continue,
+impl Config {
+    /// Where the projected eye's frame lands at width `w`, given the source's
+    /// own size: the crop's shape, on even numbers.
+    fn eye_size(&self, src_w: u32, src_h: u32, w: u32) -> (u32, u32) {
+        let (ew, eh) = match self.layout.as_str() {
+            "sbs" => (src_w / 2, src_h),
+            "tb" => (src_w, src_h / 2),
+            _ => (src_w, src_h),
         };
-        if handle(req, &state)? {
-            return finish(state);
-        }
+        let h = (w as f64 * eh.max(1) as f64 / ew.max(1) as f64).round() as u32;
+        (w & !1, h.max(2) & !1)
     }
 }
 
-fn finish(state: Arc<Mutex<Session>>) -> Result<Vec<Clip>> {
-    let mut s = state.lock().unwrap();
-    s.drop_frames();
-    Ok(std::mem::take(&mut s.clips))
-}
-
-/// Returns true when the session is over.
-fn handle(mut req: tiny_http::Request, state: &Arc<Mutex<Session>>) -> Result<bool> {
-    let url = req.url().to_string();
-    let (path, query) = match url.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (url, String::new()),
+/// `n` frames of the projected eye from `t_ms` on, `fps` apart and `w` wide.
+///
+/// Software decode on purpose: one frame does not amortize setting up a
+/// hardware decoder, and a preview that fails without a word on a fussy driver
+/// is worse than one that is a second slower. The transcode is where hardware
+/// decode is worth its risk. It gives up when `wanted` says so.
+pub fn eyes(clip: &Clip, t_ms: f64, n: usize, fps: f64, w: u32, wanted: &dyn Fn() -> bool) -> Result<Vec<Eye>> {
+    let (sw, sh) = match (clip.src_w, clip.src_h) {
+        (0, _) | (_, 0) => {
+            crate::ffmpeg::dims(&clip.src).map(|(w, h)| (w as u32, h as u32))?
+        }
+        wh => wh,
     };
-    match (req.method().clone(), path.as_str()) {
-        (Method::Get, "/") | (Method::Get, "/index.html") => {
-            let _ = req.respond(
-                Response::from_string(include_str!("vr.html"))
-                    .with_header(header("Content-Type", "text/html; charset=utf-8")),
-            );
-        }
-        // The ONE projection definition, shared verbatim with vr_project.py's
-        // aiming page in the training tree, which keeps a byte-identical copy
-        // and checks it (`grid_check.py`). The preview and the render agree
-        // per pixel because there is exactly one mapping, spelled once.
-        (Method::Get, "/projector.js") => {
-            let _ = req.respond(
-                Response::from_string(include_str!("projector.js"))
-                    .with_header(header("Content-Type", "text/javascript; charset=utf-8")),
-            );
-        }
-        (Method::Get, "/api/state") => {
-            let s = state.lock().unwrap();
-            let _ = req.respond(json_response(&state_json(&s)));
-        }
-        // The active catalog, same as the review page's -- both are surfaces of
-        // the app that opened them and speak the language the picker is set to.
-        (Method::Get, "/api/lang") => {
-            let _ = req.respond(json_response(&crate::lang::catalog_json()));
-        }
-        (Method::Get, "/api/clips") => {
-            let s = state.lock().unwrap();
-            let _ = req.respond(json_response(&clips_json(&s)));
-        }
-        // Frames are ffmpeg seeks into an 8K source -- seconds each. They go to
-        // a thread so a slow decode never freezes the page's controls (or the
-        // Done button) behind it.
-        (Method::Get, "/api/frame") => {
-            let st = state.clone();
-            std::thread::spawn(move || frame_request(req, &st, &query));
-        }
-        (Method::Get, "/api/burst") => {
-            let st = state.clone();
-            std::thread::spawn(move || burst_request(req, &st, &query));
-        }
-        (Method::Post, "/api/config") => {
-            let body = read_body(&mut req);
-            let mut s = state.lock().unwrap();
-            match apply_patch(&mut s, &body) {
-                Ok(relayout) => {
-                    if relayout {
-                        s.drop_frames();
-                    }
-                    let cfg = s.cur().cfg.clone();
-                    let path = s.cur().sidecar.clone();
-                    save(&path, &cfg)?;
-                    let _ = req.respond(json_response(&serde_json::json!({
-                        "ok": true, "cfg": cfg_json(&cfg)
-                    })));
-                }
-                Err(e) => {
-                    let _ = req.respond(json_response(&serde_json::json!({
-                        "ok": false, "error": format!("{e:#}")
-                    })));
-                }
-            }
-        }
-        (Method::Post, "/api/aim") => {
-            let body = read_body(&mut req);
-            let mut s = state.lock().unwrap();
-            match parse_aim(&body) {
-                Some(aim) => {
-                    let i = s.idx;
-                    s.clips[i].cfg.aim = aim;
-                    s.clips[i].cfg.touched = true;
-                    s.clips[i].cfg.skip = false;
-                    let (cfg, path) = (s.clips[i].cfg.clone(), s.clips[i].sidecar.clone());
-                    save(&path, &cfg)?;
-                    let _ = req.respond(json_response(&serde_json::json!({
-                        "ok": true, "aim": aim
-                    })));
-                }
-                None => {
-                    let _ = req.respond(json_response(&serde_json::json!({
-                        "ok": false, "error": "bad aim"
-                    })));
-                }
-            }
-        }
-        // "not VR after all" -- a false positive on the detector must have a
-        // one-click way out that is not "quit and pass a flag".
-        (Method::Post, "/api/skip") => {
-            let mut s = state.lock().unwrap();
-            let i = s.idx;
-            s.clips[i].cfg.skip = !s.clips[i].cfg.skip;
-            s.clips[i].cfg.touched = true;
-            let (cfg, path) = (s.clips[i].cfg.clone(), s.clips[i].sidecar.clone());
-            save(&path, &cfg)?;
-            let _ = req.respond(json_response(&serde_json::json!({
-                "ok": true, "skip": cfg.skip
-            })));
-        }
-        (Method::Post, "/api/clip") => {
-            let body = read_body(&mut req);
-            let mut s = state.lock().unwrap();
-            let i = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v["index"].as_u64())
-                .map(|i| i as usize);
-            match i {
-                Some(i) if i < s.clips.len() => {
-                    if i != s.idx {
-                        s.idx = i;
-                        s.drop_frames(); // a new clip means new eye frames entirely
-                    }
-                    let _ = req.respond(json_response(&serde_json::json!({
-                        "ok": true, "idx": i
-                    })));
-                }
-                _ => {
-                    let _ = req.respond(json_response(&serde_json::json!({
-                        "ok": false, "error": "bad index"
-                    })));
-                }
-            }
-        }
-        (Method::Post, "/api/done") => {
-            let _ = req.respond(Response::from_string("ok"));
-            return Ok(true);
-        }
-        _ => {
-            let _ = req.respond(Response::from_string("not found").with_status_code(404));
-        }
+    let (w, h) = clip.cfg.eye_size(sw, sh, w);
+    let mut vf: Vec<String> = clip.cfg.crop_expr().map(str::to_string).into_iter().collect();
+    if n > 1 {
+        vf.push(format!("fps={fps}"));
     }
-    Ok(false)
-}
-
-fn read_body(req: &mut tiny_http::Request) -> String {
-    let mut s = String::new();
-    let _ = std::io::Read::read_to_string(req.as_reader(), &mut s);
-    s
-}
-
-/// Apply a config patch. Returns true when the change re-crops the eye, which
-/// makes every held frame wrong.
-fn apply_patch(s: &mut Session, body: &str) -> Result<bool> {
-    let v: serde_json::Value = serde_json::from_str(body).context("bad config payload")?;
-    let obj = v.as_object().context("config patch is not an object")?;
-    let i = s.idx;
-    let dur = s.clips[i].dur_ms;
-    let cfg = &mut s.clips[i].cfg;
-    let mut relayout = false;
-    for (k, val) in obj {
-        match k.as_str() {
-            "layout" => {
-                let l = val.as_str().context("layout must be a string")?;
-                if !["sbs", "tb", "mono"].contains(&l) {
-                    anyhow::bail!("unknown layout {l:?}");
-                }
-                relayout |= cfg.layout != l;
-                cfg.layout = l.into();
-            }
-            "projection" => {
-                let p = val.as_str().context("projection must be a string")?;
-                if !["hequirect", "fisheye", "equirect"].contains(&p) {
-                    anyhow::bail!("unknown projection {p:?}");
-                }
-                cfg.projection = p.into();
-            }
-            // same bounds vr_project.py enforces, so a config valid in one
-            // tool is valid in the other
-            "ih_fov" => cfg.ih_fov = num(val, 120.0, 360.0)?,
-            "h_fov" => cfg.h_fov = num(val, 10.0, 150.0)?,
-            "v_fov" => {
-                cfg.v_fov = if val.is_null() {
-                    None
-                } else {
-                    Some(num(val, 10.0, 150.0)?)
-                }
-            }
-            "roll" => cfg.roll = num(val, -180.0, 180.0)?,
-            "out_w" => cfg.out_w = num(val, 64.0, 4096.0)? as u32,
-            "out_h" => cfg.out_h = num(val, 64.0, 4096.0)? as u32,
-            "range_ms" => {
-                cfg.range_ms = if val.is_null() {
-                    None
-                } else {
-                    let a = val.as_array().context("range_ms must be [t0, t1]")?;
-                    if a.len() != 2 {
-                        anyhow::bail!("range_ms must be [t0, t1]");
-                    }
-                    let t0 = num(&a[0], 0.0, dur.max(1.0))?;
-                    let t1 = num(&a[1], 0.0, dur.max(1.0))?;
-                    if t1 - t0 < 1000.0 {
-                        anyhow::bail!("a render range must be at least a second long");
-                    }
-                    Some([t0, t1])
-                }
-            }
-            other => anyhow::bail!("unknown config field {other:?}"),
-        }
-    }
-    cfg.touched = true;
-    cfg.skip = false;
-    Ok(relayout)
-}
-
-fn num(v: &serde_json::Value, lo: f64, hi: f64) -> Result<f64> {
-    let n = v.as_f64().context("expected a number")?;
-    if !n.is_finite() || n < lo || n > hi {
-        anyhow::bail!("{n} is out of range ({lo}..{hi})");
-    }
-    Ok(n)
-}
-
-fn parse_aim(body: &str) -> Option<Aim> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let a = &v["aim"];
-    let yaw = a["yaw"].as_f64()?;
-    let pitch = a["pitch"].as_f64()?;
-    if !yaw.is_finite() || !pitch.is_finite() {
-        return None;
-    }
-    Some(Aim {
-        yaw: wrap180(yaw),
-        pitch: pitch.clamp(-90.0, 90.0),
-    })
-}
-
-fn cfg_json(c: &Config) -> serde_json::Value {
-    let mut v = serde_json::to_value(c).expect("config serializes");
-    v["v_fov_auto"] = serde_json::json!(c.auto_v_fov());
-    v["aspect_warning"] = match c.aspect_warning() {
-        Some(w) => serde_json::json!(w),
-        None => serde_json::Value::Null,
-    };
-    v
-}
-
-fn state_json(s: &Session) -> serde_json::Value {
-    let c = s.cur();
-    serde_json::json!({
-        "id": c.name,
-        "cfg": cfg_json(&c.cfg),
-        "src_w": c.src_w,
-        "src_h": c.src_h,
-        "duration_ms": c.dur_ms,
-        "idx": s.idx,
-        "n_clips": s.clips.len(),
-        "theme": crate::theme::css_vars(),
-    })
-}
-
-fn clips_json(s: &Session) -> serde_json::Value {
-    serde_json::json!({
-        "idx": s.idx,
-        "clips": s.clips.iter().map(|c| serde_json::json!({
-            "id": c.name,
-            "aimed": c.cfg.aimed() && !c.cfg.skip,
-            "ranged": c.cfg.range_ms.is_some(),
-            "skipped": c.cfg.skip,
-        })).collect::<Vec<_>>(),
-    })
-}
-
-// --------------------------------------------------------------------------
-// frame endpoints
-// --------------------------------------------------------------------------
-
-fn qparam(query: &str, key: &str) -> Option<String> {
-    query.split('&').find_map(|kv| {
-        let (k, v) = kv.split_once('=')?;
-        (k == key).then(|| v.to_string())
-    })
-}
-
-fn qnum(query: &str, key: &str) -> Option<f64> {
-    qparam(query, key)?.parse().ok()
-}
-
-/// `mode=equi` is the working frame: the equirect eye, which the page projects
-/// itself. `mode=proj` re-projects it here through the render's own v360 -- the
-/// A/B reference (V), and the only thing that can catch the shader disagreeing
-/// with the renderer.
-fn frame_request(req: tiny_http::Request, state: &Arc<Mutex<Session>>, query: &str) {
-    let (src, layout, cfg, dur) = {
-        let s = state.lock().unwrap();
-        let c = s.cur();
-        (c.src.clone(), c.cfg.layout.clone(), c.cfg.clone(), c.dur_ms)
-    };
-    let t_ms = match qnum(query, "t_ms") {
-        Some(t) => t.clamp(0.0, (dur - 50.0).max(0.0)),
-        None => {
-            let _ = req.respond(Response::from_string("bad t_ms").with_status_code(400));
-            return;
-        }
-    };
-    let key = (t_ms.round() as i64, layout.clone());
-
-    let cached = state.lock().unwrap().take_frame(&key);
-    let eye = match cached {
-        Some(d) => d,
-        None => match eye_jpeg(&src, &cfg, t_ms) {
-            Some(d) => {
-                let d = Arc::new(d);
-                state.lock().unwrap().put_frame(key, d.clone());
-                d
-            }
-            None => {
-                let _ =
-                    req.respond(Response::from_string("frame failed").with_status_code(500));
-                return;
-            }
-        },
-    };
-
-    let mode = qparam(query, "mode").unwrap_or_else(|| "proj".into());
-    let (yaw, pitch) = match (qnum(query, "yaw"), qnum(query, "pitch")) {
-        (Some(y), Some(p)) => (wrap180(y), p.clamp(-90.0, 90.0)),
-        _ => (cfg.aim.yaw, cfg.aim.pitch),
-    };
-    let body = if mode == "equi" {
-        Some((*eye).clone())
-    } else {
-        project_jpeg(&eye, &cfg, yaw, pitch)
-    };
-    match body {
-        Some(data) => {
-            let _ = req.respond(
-                Response::from_data(data)
-                    .with_header(header("Content-Type", "image/jpeg"))
-                    .with_header(header("Cache-Control", "no-store")),
-            );
-        }
-        None => {
-            let _ = req.respond(Response::from_string("projection failed").with_status_code(500));
-        }
-    }
-}
-
-/// ~2 s of eye frames as ONE tiled sheet. Frames, not a projection: the page
-/// loops them under the LIVE aim, so the motion check -- does the stroke stay in
-/// frame WHILE it moves, which a still cannot answer -- survives a re-aim
-/// without refetching. Twenty seeks into an 8K source would cost far more than
-/// this single decode.
-fn burst_request(req: tiny_http::Request, state: &Arc<Mutex<Session>>, query: &str) {
-    let (src, cfg, dur) = {
-        let s = state.lock().unwrap();
-        let c = s.cur();
-        (c.src.clone(), c.cfg.clone(), c.dur_ms)
-    };
-    let t_ms = match qnum(query, "t_ms") {
-        Some(t) => t.clamp(0.0, (dur - 2100.0).max(0.0)),
-        None => {
-            let _ = req.respond(Response::from_string("bad t_ms").with_status_code(400));
-            return;
-        }
-    };
-    match burst_sheet(&src, &cfg, t_ms) {
-        Some(data) => {
-            let _ = req.respond(
-                Response::from_data(data)
-                    .with_header(header("Content-Type", "image/jpeg"))
-                    .with_header(header("X-Cols", &BURST_COLS.to_string()))
-                    .with_header(header("X-Rows", &BURST_ROWS.to_string()))
-                    .with_header(header("X-Fps", &BURST_FPS.to_string()))
-                    .with_header(header("Cache-Control", "no-store")),
-            );
-        }
-        None => {
-            let _ = req.respond(Response::from_string("burst failed").with_status_code(500));
-        }
-    }
-}
-
-/// The equirect eye at `t_ms`, as JPEG bytes. Fast (keyframe) seek: this is an
-/// aiming preview, and a frame or two of imprecision is invisible against the
-/// seconds an accurate seek into an 8K HEVC source would cost.
-fn eye_jpeg(src: &Path, cfg: &Config, t_ms: f64) -> Option<Vec<u8>> {
-    let mut vf: Vec<String> = Vec::new();
-    if let Some(c) = cfg.crop_expr() {
-        vf.push(c.to_string());
-    }
-    vf.push(format!("scale={PROJ_W}:-2"));
-    // Software decode on purpose, matching vr_project.py's frame cache: one
-    // frame does not amortize hardware-decoder setup, and a preview that
-    // silently fails on a fussy driver is worse than one that is a second
-    // slower. The transcode is where hardware decode is worth its risk.
-    let out = Command::new("ffmpeg")
-        .args(["-y", "-nostdin", "-loglevel", "error"])
-        .args(["-ss", &format!("{:.3}", t_ms / 1000.0)])
+    vf.push(format!("scale={w}:{h}"));
+    let t = t_ms.clamp(0.0, (clip.dur_ms - 50.0).max(0.0));
+    let mut c = crate::proc::command("ffmpeg");
+    c.args(["-nostdin", "-loglevel", "error"])
+        .args(["-ss", &format!("{:.3}", t / 1000.0)])
         .arg("-i")
-        .arg(src)
-        .args(["-frames:v", "1", "-vf", &vf.join(",")])
-        .args(["-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+        .arg(&clip.src)
+        .args(["-an", "-frames:v", &n.to_string(), "-vf", &vf.join(",")])
+        .args(["-pix_fmt", "bgra", "-f", "rawvideo", "-"]);
+    let out = crate::proc::output_while(c, None, wanted).context("ffmpeg could not read a frame")?;
+    let size = (w * h * 4) as usize;
+    let eyes: Vec<Eye> = out
+        .chunks_exact(size)
+        .map(|c| Eye { w: w as usize, h: h as usize, px: c.to_vec() })
+        .collect();
+    anyhow::ensure!(!eyes.is_empty(), "ffmpeg read no frame at {:.1} s", t / 1000.0);
+    Ok(eyes)
 }
 
-/// The cached eye frame through ffmpeg's own v360 -- the A/B reference. Fed on
-/// stdin, so the source is never seeked a second time.
-fn project_jpeg(eye: &[u8], cfg: &Config, yaw: f64, pitch: f64) -> Option<Vec<u8>> {
-    let w = PROJ_W - (PROJ_W % 2);
-    let h = {
-        let h = (w as f64 * cfg.out_h as f64 / cfg.out_w as f64).round() as u32;
-        h.max(2) & !1
-    };
-    let mut child = Command::new("ffmpeg")
-        .args(["-y", "-nostdin", "-loglevel", "error"])
-        .args(["-f", "image2pipe", "-i", "pipe:0"])
-        .args(["-frames:v", "1", "-vf", &cfg.v360_expr(yaw, pitch, w, h)])
-        .args(["-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // The JPEG is bigger than a pipe buffer, so the write has to run alongside
-    // the read -- feeding it inline would deadlock on the first full buffer.
-    let mut stdin = child.stdin.take()?;
-    let buf = eye.to_vec();
-    std::thread::spawn(move || {
-        let _ = stdin.write_all(&buf);
-    });
-    let out = child.wait_with_output().ok()?;
-    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
-}
-
-fn burst_sheet(src: &Path, cfg: &Config, t_ms: f64) -> Option<Vec<u8>> {
-    let n = BURST_COLS * BURST_ROWS;
-    let tile_w = (PROJ_W / BURST_COLS).max(2) & !1;
-    let mut vf: Vec<String> = Vec::new();
-    if let Some(c) = cfg.crop_expr() {
-        vf.push(c.to_string());
-    }
-    vf.push(format!("fps={BURST_FPS}"));
-    vf.push(format!("scale={tile_w}:-2"));
-    vf.push(format!("tile={BURST_COLS}x{BURST_ROWS}"));
-    // a little more source than the tile needs, so it never flushes short
-    let span = n as f64 / BURST_FPS * 1.25;
-    let out = Command::new("ffmpeg")
-        .args(["-y", "-nostdin", "-loglevel", "error"])
-        .args(["-ss", &format!("{:.3}", t_ms / 1000.0)])
-        .args(["-t", &format!("{span:.2}")])
-        .arg("-i")
-        .arg(src)
-        .args(["-an", "-vf", &vf.join(",")])
+/// The same moment through ffmpeg's own v360, the engine the draft renders
+/// with: the one picture that can catch the preview's projector disagreeing
+/// with the render.
+pub fn reference(eye: &Eye, cfg: &Config, w: usize, h: usize, wanted: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    let mut c = crate::proc::command("ffmpeg");
+    c.args(["-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra"])
+        .args(["-s", &format!("{}x{}", eye.w, eye.h), "-i", "pipe:0"])
         .args(["-frames:v", "1"])
-        .args(["-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "-"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
-}
-
-// --------------------------------------------------------------------------
-
-fn header(field: &str, value: &str) -> Header {
-    Header::from_bytes(field.as_bytes(), value.as_bytes()).expect("static header")
-}
-
-fn json_response(v: &serde_json::Value) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_data(v.to_string().into_bytes())
-        .with_header(header("Content-Type", "application/json"))
-}
-
-fn open_browser(url: &str) {
-    #[cfg(windows)]
-    let r = Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    #[cfg(not(windows))]
-    let r = Command::new("xdg-open").arg(url).spawn();
-    let _ = r;
+        .args(["-vf", &cfg.v360_expr(cfg.aim.yaw, cfg.aim.pitch, w as u32, h as u32)])
+        .args(["-pix_fmt", "bgra", "-f", "rawvideo", "-"]);
+    let out = crate::proc::output_while(c, Some(eye.px.clone()), wanted).context("ffmpeg could not project that frame")?;
+    anyhow::ensure!(out.len() == w * h * 4, "ffmpeg could not project that frame");
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1157,7 +645,7 @@ mod tests {
     // The encoder squashes every clip into a square (`scale=enc_res:enc_res`),
     // so the viewport aspect IS the anamorphic factor the model sees. The
     // default has to be the corpus's 16:9, and a departure has to be visible --
-    // it is the one setting on this page that can quietly put a draft
+    // it is the one setting on the aiming screen that can quietly put a draft
     // off-distribution while the preview still looks perfectly aimed.
     #[test]
     fn the_default_viewport_matches_the_corpus_anamorphic_shape() {
