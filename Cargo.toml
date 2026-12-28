@@ -44,6 +44,8 @@ windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
+    # Total physical RAM for the startup report.
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 
@@ -61,13 +63,12 @@ clap = { version = "4", features = ["derive"] }
 indicatif = "0.18"
 console = "0.16"
 signal-hook = { version = "0.4", default-features = false }
-# No ndarray here on purpose: tensors go in and out of ort as (shape, &[T]),
-# which keeps us off ort's own ndarray version and out of dependency conflicts.
+# Tensors use shapes and slices directly.
 # The default feature set with rustls in place of the platform TLS: the
 # prebuilt runtime is fetched at build time, and a Linux build then needs no
 # OpenSSL headers on the host.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = [
-    "std", "ndarray", "tracing", "download-binaries", "tls-rustls",
+    "std", "tracing", "download-binaries", "tls-rustls",
     "copy-dylibs", "api-31",
 ] }
 serde = { version = "1", features = ["derive"] }
@@ -80,7 +81,6 @@ tiny_http = "0.12.2"
 # The chimes. Decoders off (default-features = false): we synthesize raw
 # samples and hand them to a SamplesBuffer, so no mp3/flac/vorbis/wav pulled in.
 rodio = { version = "0.23", default-features = false, features = ["playback"] }
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 midly = { version = "0.5.3", default-features = false, features = ["std"] }
 # The window. GPUI draws straight on the platform's own graphics API (DirectX on
 # Windows, Vulkan on Linux through Wayland or X11): no browser and no webview
@@ -97,10 +97,10 @@ gpui_renderer_wgpu = { version = "0.3.0", optional = true, features = ["test-sup
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform_linux = { version = "0.3.0", features = ["wayland", "x11"] }
 
-# How much is left on a disk, which Windows is asked through its own API above.
+# Disk space, process groups and total physical RAM.
 [target.'cfg(not(windows))'.dependencies.rustix]
 version = "1"
-features = ["fs", "process"]
+features = ["fs", "process", "system"]
 
 # The GPU floor on every other platform. DirectML is Windows-only, and the
 # encoder's packed attention has no CPU kernel, so a Linux build needs a GPU

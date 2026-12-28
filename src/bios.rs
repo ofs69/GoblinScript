@@ -136,6 +136,29 @@ impl Post {
     }
 }
 
+#[cfg(windows)]
+fn total_memory_bytes() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer is writable and dwLength describes the entire struct.
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.ok()?;
+    Some(memory.ullTotalPhys)
+}
+
+#[cfg(target_os = "linux")]
+fn total_memory_bytes() -> Option<u64> {
+    let memory = rustix::system::sysinfo();
+    (memory.totalram as u64).checked_mul(u64::from(memory.mem_unit))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn total_memory_bytes() -> Option<u64> {
+    None
+}
+
 /// The host half of the report: everything knowable without the model bundle.
 pub fn system(p: &Post, cache_root: &std::path::Path, ffmpeg_version: Option<&str>) {
     match ffmpeg_version {
@@ -159,9 +182,7 @@ pub fn system(p: &Post, cache_root: &std::path::Path, ffmpeg_version: Option<&st
 
     // 8 GB is the floor the goblins are documented to want. Below it the app
     // still runs -- this is the line that explains why it struggled, not a gate.
-    if let Ok(mut sys) = sysinfo::System::new() {
-        sys.refresh_memory();
-        let total = sys.total_memory();
+    if let Some(total) = total_memory_bytes() {
         let status = if total < 8 * 1024 * 1024 * 1024 { Status::Warn } else { Status::Ok };
         p.memory(total / 1024, status);
         if matches!(status, Status::Warn) {
@@ -239,6 +260,19 @@ pub fn ready(p: &Post) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn startup_reports_physical_memory_in_bytes() {
+        let total = total_memory_bytes().expect("physical memory");
+        assert!(total >= 1024 * 1024 && total.is_multiple_of(1024));
+        #[cfg(target_os = "linux")]
+        if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+            let line = info.lines().find(|line| line.starts_with("MemTotal:")).unwrap();
+            let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert_eq!(total, kib * 1024);
+        }
+    }
 
     // A value that outgrows its column must be cut, not allowed to shove the
     // status chip out of the right-hand line -- the alignment IS the read.
