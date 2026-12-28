@@ -66,13 +66,15 @@ den("tray.vr", "key:p", "click:vr den.vr=1 den.picked=1", "click:drop-1 den.vr=0
     "key:escape den.vr=0 den.picked=0", "click:undo den.vr=1 den.picked=1", "key:space den.vr=0 den.picked=0",
     "key:up", "click:vr den.vr=1", "key:a den.picked=6 den.vr=1", "key:a den.picked=0 den.vr=0",
     why="The VR mark of a video goes with its pick, and comes back with it.")
-den("tray.keys", "click:pick-2", "click:0 den.folder=Archive", "click:pick-1 den.held=0", "key:p den.held=4 den.tray_focus=false",
-    "key:tab:11 den.tray_focus=true den.at=1", "key:down den.tray_at=1 den.at=1", "key:enter den.folder=Shelf den.at=2 den.tray_focus=true",
-    "key:end den.tray_at=3", "key:enter den.folder=Archive den.at=1", "key:delete den.picked=1 den.held=2 den.tray_at=1",
-    "key:home den.tray_at=0", "key:pagedown den.tray_at=1", "key:pageup den.tray_at=0", "key:delete den.picked=0 den.gone=true den.held=0",
-    "key:ctrl-z den.picked=1", "key:escape den.focus=true den.picked=1", "key:down den.at=2",
-    "key:tab:11 den.tray_focus=true", "key:p den.tray=false den.focus=true", fixture="folders.shelves",
-    why="One Tab stop holds the picks: arrows walk them, Enter goes there, Del takes one off, Escape leaves.")
+# Only Windows has a Drives button before the tray.
+for name, display, tabs in [("tray.keys", "desk", 11), ("tray.keys.linux", "linux", 10)]:
+    den(name, "click:pick-2", "click:0 den.folder=Archive", "click:pick-1 den.held=0", "key:p den.held=4 den.tray_focus=false",
+        f"key:tab:{tabs} den.tray_focus=true den.at=1", "key:down den.tray_at=1 den.at=1", "key:enter den.folder=Shelf den.at=2 den.tray_focus=true",
+        "key:end den.tray_at=3", "key:enter den.folder=Archive den.at=1", "key:delete den.picked=1 den.held=2 den.tray_at=1",
+        "key:home den.tray_at=0", "key:pagedown den.tray_at=1", "key:pageup den.tray_at=0", "key:delete den.picked=0 den.gone=true den.held=0",
+        "key:ctrl-z den.picked=1", "key:escape den.focus=true den.picked=1", "key:down den.at=2",
+        f"key:tab:{tabs} den.tray_focus=true", "key:p den.tray=false den.focus=true", fixture="folders.shelves", rows=(display,),
+        why="One Tab stop holds the picks: arrows walk them, Enter goes there, Del takes one off, Escape leaves.")
 den("tray.away", "click:pick-3 den.picked=1", "click:0 den.folder=Archive", "click:away den.tray=true den.held=2", fixture="folders.shelves")
 den("tray.filter", "key:p", "click:pick-2", "key:ctrl-f", "text:04 den.rows=1", 'click:held-1 den.filter.text="" den.rows=6 den.at=2')
 den("tray.large", "key:p", "key:a den.held=2049", "wheel:tray-box:.5:.6:-640 den.scroll=0 den.tray_scroll<0", "click:unpick den.held=0",

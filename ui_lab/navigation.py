@@ -176,7 +176,7 @@ for edge in ("top", "bottom", "left", "right", "top-left", "bottom-left", "top-r
 # A focus number is the index of the first observation of that GPUI FocusHandle
 # in this case. Walk to each stop, wrap forward and backward, then restore.
 for fixture, screen, count, rows in [
-    ("small", "den", 17, DEFAULT), ("mixed", "board", 20, DEFAULT), ("bench", "bench", 24, DEFAULT),
+    ("small", "den", 17, ("desk",)), ("mixed", "board", 20, DEFAULT), ("bench", "bench", 24, DEFAULT),
     ("crop", "crop", 15, DEFAULT), ("aim", "aim", 16, DEFAULT),
     # The Windows-only Drives control accounts for one extra forward tab.
     ("small", "den", 16, ("linux",)),
