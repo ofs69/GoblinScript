@@ -28,9 +28,19 @@ jobs:
       # The audio crate links ALSA on Linux, and the window links fontconfig
       # and xkbcommon (for Wayland and for X11); the runner image carries the
       # headers only when asked. Wayland, Vulkan and X11 are loaded at run time.
-      - name: Linux build packages
+      # The process cancellation test runs FFmpeg on a synthetic video.
+      - name: Linux build and test packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libasound2-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+
+      - name: Ensure FFmpeg is available for Windows tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+          }
+          ffmpeg -version
 
       - name: Cache cargo
         uses: actions/cache@v4
