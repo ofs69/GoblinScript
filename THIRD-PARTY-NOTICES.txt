@@ -1919,7 +1919,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 --------------------------------------------------------------------------------
 Used by:
-    * tiny_http 0.12.0
+    * tiny_http 0.12.2
 
 Copyright (c) 2014-2019 The tiny-http contributors
 
