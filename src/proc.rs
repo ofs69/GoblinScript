@@ -95,11 +95,10 @@ impl Family {
 /// picture of a large video can take seconds, and whoever asked may have moved
 /// on after one.
 pub fn output_while(mut c: Command, feed: Option<Vec<u8>>, wanted: &dyn Fn() -> bool) -> anyhow::Result<Vec<u8>> {
-    let mut child = c
-        .stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() })
+    c.stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    let (mut child, family) = Family::spawn(c)?;
     // more than a pipe holds goes either way, so both ends have a hand of
     // their own
     let mut from = child.stdout.take().expect("piped");
@@ -117,7 +116,8 @@ pub fn output_while(mut c: Command, feed: Option<Vec<u8>>, wanted: &dyn Fn() -> 
     while !read.is_finished() {
         if !gone && !wanted() {
             gone = true;
-            let _ = child.kill();
+            // A launcher can leave the real ffmpeg holding the pipe open.
+            family.kill();
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -212,6 +212,14 @@ mod tests {
     #[test]
     fn a_tool_nobody_waits_for_is_stopped() {
         let run = |s: &str| {
+            // Exercise a launcher even when ffmpeg is installed directly.
+            #[cfg(windows)]
+            let mut c = {
+                let mut launcher = command("cmd.exe");
+                launcher.args(["/d", "/c", "ffmpeg"]);
+                launcher
+            };
+            #[cfg(not(windows))]
             let mut c = command("ffmpeg");
             c.args(["-loglevel", "error", "-re", "-f", "lavfi", "-i", &format!("color=s=16x16:r=10:d={s}")])
                 .args(["-pix_fmt", "gray", "-f", "rawvideo", "-"]);
