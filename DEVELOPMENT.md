@@ -1041,23 +1041,16 @@ kernel rather than about the card. The draft is EP-independent at the product
 level: the CUDA build's funscript scores the same against the reference draft
 as DirectML's does.
 
-**Which ONNX Runtime is a per-package choice, and it is about Blackwell.** The
-DirectML build links the runtime the `ort` crate downloads, which is the only
-one of the two that has a DirectML EP. Its CUDA provider is compiled for
-sm_75, sm_80 and sm_90 with NO PTX, so it has no kernel for a Blackwell card
-and nothing to JIT one from -- an RTX 50-series machine would have no GPU path
-at all on Linux. So the CUDA builds link Microsoft's own
-`onnxruntime-*-gpu_cuda12` package instead, which covers sm_61 to sm_120 on
-Windows and sm_60 to sm_120 on Linux, and they ship it beside the binary.
+**Each package ships the runtime it links.** The DirectML build uses the
+runtime the `ort` crate downloads. Both CUDA builds use Microsoft's
+`onnxruntime-*-gpu_cuda12` packages. Both include `sm_120a` kernels for
+GeForce RTX 50 series GPUs.
 `ORT_LIB_LOCATION` points at its `lib` folder; it is the variable cargo reads
 and the one `xtask` packs from, so a zip cannot carry a runtime its binary was
 not built against. On Linux that package holds the `.so` alone, and
-`ort-sys` links a lib folder statically unless `ORT_PREFER_DYNAMIC_LINK=1`
-says otherwise -- without it the build looks for `libonnxruntime.a`, finds
-none, and stops with "could not link". `cargo xtask dist` sets it for the
-builds it runs, so it is a bare `cargo build` that wants it in the
-environment. Windows needs no such thing: its
-`onnxruntime.lib` is the import library `ort-sys` asks for by name.
+`ort-sys` needs `ORT_PREFER_DYNAMIC_LINK=1` to link it. Windows uses the
+`onnxruntime.lib` import library. `cargo xtask dist` sets the variable for
+both CUDA builds.
 
 **The encoder runs ONE attention kernel on every card, and the choice is
 ours.** ONNX Runtime picks the kernel for a `MultiHeadAttention` node per GPU,
@@ -1082,18 +1075,13 @@ the older libraries load and then fail on a missing symbol, saying
 `undefined symbol: cudaLibraryGetKernel` on Linux and nothing useful at all on
 Windows (`Error 127`).
 
-**The ONNX Runtime version is PAIRED to the `ort` crate, and the pairing is not
-advisory.** Each `ort-sys` release names the runtime it carries bindings for --
-rc.12 is 1.24, rc.13 is 1.28 -- and the crate's `api-NN` feature has to match:
-`api-28` for 1.28. Running rc.12's bindings against 1.29 builds, links, draws a
-numerically correct draft, and then ABORTS on Linux at teardown with `corrupted
-double-linked list` (exit 134). It is silent on Windows, which is the trap: the
-same mismatch is there and only one platform says so. The isolation that found
-it is worth keeping: ORT 1.24.4 linked dynamically exits cleanly, so it is the
-version gap and not the dynamic linking. When bumping either side, bump both,
-and check the CUDA provider's architectures with `cuobjdump --list-elf` before
-believing a version reaches the cards it claims to -- it carries NO PTX, so
-what is not compiled in cannot be JIT'd.
+**Match the ONNX Runtime minor version to the Rust bindings.** `ort` and
+`ort-sys` 2.0.0-rc.15 use `api-31`. The DirectML build links 1.31.0 and
+the CUDA builds link 1.31.1. Update both workflows with the bindings.
+Check both providers with `cuobjdump --list-elf` for RTX 50 support and
+`llvm-readobj --needed-libs` (Linux) or `--coff-imports` (Windows) for
+dependencies. Test through process exit, since mismatched bindings can
+produce a correct draft and still crash at teardown.
 
 `cargo xtask dist` packs `dist/goblinscript-<ver>-windows-dml.zip` (exe +
 DirectML.dll + `THIRD-PARTY-NOTICES.txt` + the operator's `README.txt` -- runs
@@ -1111,15 +1099,13 @@ caught before it goes out.
 library in a way that does NOT resolve that library's own dependencies from
 PATH: `cudnn64_9.dll` on PATH is reported missing, and only a copy beside the
 binary is found. So an installed CUDA on the user's machine buys nothing, and
-the ten libraries `cargo xtask cuda-libs` names ride in the zip instead. They
+the libraries `cargo xtask cuda-libs` names ride in the zip instead. They
 come from NVIDIA's redistributable archives into `cuda-libs/`
 (or `CUDA_LIBS_DIR`); the release workflow fetches them, a local pack does
-not, and a missing one stops the pack by name. `CUDA_RUNTIME_WINDOWS` in
-`xtask` is the list, and it is the MINIMUM measured by removing libraries
-until the graphs broke -- `cudnn_engines_precompiled` is what the shot-cut
-detector's Conv3d builds its engine from, while `cudnn_adv`, `cufft`, `curand`
-and `nvrtc` are another 638 MB that changed no timing. NVIDIA's redistribution
-terms go into that zip's notices file.
+not, and a missing one stops the pack by name. Both platforms need
+`cudnn_engines_precompiled` for the shot-cut detector's Conv3d. The Linux
+provider also links `libcurand.so.10`. NVIDIA's redistribution terms go
+into the CUDA zip's notices file.
 
 That runtime is ~1.3 GB, which is why Windows gets two zips: an NVIDIA owner
 takes the CUDA one and reads 60 ms against DirectML's 72 on a 4090, one sixth

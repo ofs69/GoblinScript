@@ -431,11 +431,7 @@ fn readme(ver: &str, windows: bool, cuda: bool) -> String {
 /// weighs 4.4 MB, and it is the engine a reader expects a convolution to
 /// want, so it rides along and a graph that reaches for it finds it.
 ///
-/// What is NOT here is as measured as what is: `cudnn_adv`, `cufft`, `curand`
-/// and `nvrtc` all ship with CUDA and none of them is reached -- 638 MB that
-/// changed no timing and broke no graph. That weight is also what an asset on
-/// a release page has no room for: either CUDA zip carrying it goes over the
-/// 2 GiB a release asset can weigh, so the four stay out for a second reason.
+/// The Linux provider also links cuRAND directly. Windows does not need it.
 ///
 /// They are IN the zip rather than a thing to go and install because ONNX
 /// Runtime loads its provider library in a way that does not resolve these
@@ -491,6 +487,7 @@ const ORT_RUNTIME_LINUX: &[&str] = &[
 /// The same runtime under Linux's names. See [`CUDA_RUNTIME_WINDOWS`].
 const CUDA_RUNTIME_LINUX: &[&str] = &[
     "libcudart.so.12",
+    "libcurand.so.10",
     "libcublas.so.12",
     "libcublasLt.so.12",
     "libcudnn.so.9",
@@ -728,7 +725,7 @@ fn main() -> Result<()> {
         if !missing.is_empty() {
             bail!(
                 "the CUDA zip needs NVIDIA's runtime in {} and these are not there:\n  {}\n\
-                 Unpack the cuda_cudart, libcublas and cudnn archives from\n  \
+                 Unpack cuda_cudart, libcublas, cudnn and (on Linux) libcurand from\n  \
                  https://developer.download.nvidia.com/compute/\n\
                  into that folder, flat, under these exact names -- or point \
                  CUDA_LIBS_DIR at a folder that holds them.",
@@ -948,6 +945,24 @@ mod bundle_tests {
         man.push_str(&format!("    \"_\": {{}}\n  }},\n  \"default\": \"{default}\"\n}}\n"));
         std::fs::write(root.join("bundle/manifest.json"), man).unwrap();
         root
+    }
+
+    #[test]
+    fn release_zip_preserves_contents_and_executable_permissions() {
+        let root = write("zip", "v0.5.1", &["v0.5.1"]);
+        let zip = root.join("release.zip");
+        let src = root.join("bundle/manifest.json");
+        super::pack(&zip, &[(src.clone(), "goblinscript".into())], "Desktop Edition").unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(zip).unwrap()).unwrap();
+        assert_eq!(std::io::read_to_string(archive.by_name("README.txt").unwrap()).unwrap(), "Desktop Edition");
+        let file = archive.by_name("goblinscript").unwrap();
+        // Windows labels the archive as DOS, so unix_mode() there reports
+        // the DOS read-only flag instead of the stored permission bits.
+        assert_eq!((file.external_attributes() >> 16) & 0o777, 0o755);
+        #[cfg(unix)]
+        assert_eq!(file.unix_mode().unwrap() & 0o777, 0o755);
+        assert_eq!(file.compression(), zip::CompressionMethod::Deflated);
+        assert_eq!(std::io::read_to_string(file).unwrap(), std::fs::read_to_string(src).unwrap());
     }
 
     #[test]

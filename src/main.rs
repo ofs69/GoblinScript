@@ -522,10 +522,6 @@ fn parse_range(s: &str) -> Result<(f64, f64), String> {
 }
 
 fn load_bundle(bundle: Option<&Path>) -> Result<Bundle> {
-    // Init the runtime right before the session that needs it.
-    if !ort::init().commit() {
-        anyhow::bail!("failed to initialize ONNX Runtime");
-    }
     match bundle {
         Some(dir) => Bundle::from_dir(dir),
         None => {

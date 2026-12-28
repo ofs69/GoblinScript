@@ -836,8 +836,7 @@ impl Bundle {
         // happens before any graph is read -- and a `?` on that line would
         // return the runtime's own words about a file it could not open.
         (|| -> Result<()> {
-            Session::builder()
-                .map_err(ort_err)?
+            session_builder()?
                 .with_execution_providers([provider])
                 .map_err(ort_err)?
                 .commit_from_memory(smallest)
@@ -892,8 +891,7 @@ impl Bundle {
         use ort::ep::CPU;
         let Some(bytes) = &self.pack().mask else { return Ok(None) };
         Ok(Some(
-            Session::builder()
-                .map_err(ort_err)?
+            session_builder()?
                 .with_execution_providers([CPU::default().build()])
                 .map_err(ort_err)?
                 .with_intra_threads(1)
@@ -907,10 +905,18 @@ impl Bundle {
     }
 }
 
+/// ORT allows one environment per process. Keep it alive between drafts,
+/// even while all the sessions have been dropped to free GPU memory.
+fn session_builder() -> Result<ort::session::builder::SessionBuilder> {
+    static ENV: std::sync::LazyLock<ort::Result<ort::environment::Environment>> =
+        std::sync::LazyLock::new(|| ort::init().build());
+    let env = ENV.as_ref().map_err(|e| anyhow::anyhow!("failed to initialize ONNX Runtime: {e}"))?;
+    Session::builder(env).map_err(ort_err)
+}
+
 fn cpu_session(bytes: &[u8], what: &str) -> Result<Session> {
     use ort::ep::CPU;
-    Session::builder()
-        .map_err(ort_err)?
+    session_builder()?
         .with_execution_providers([CPU::default().build()])
         .map_err(ort_err)?
         .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -965,8 +971,7 @@ fn session(bytes: &[u8], what: &str) -> Result<Session> {
     {
         use ort::ep::CUDA;
         let cuda = (|| -> Result<Session> {
-            Session::builder()
-                .map_err(ort_err)?
+            session_builder()?
                 .with_execution_providers([
                     CUDA::default().build().error_on_failure(),
                     CPU::default().build(),
@@ -986,8 +991,7 @@ fn session(bytes: &[u8], what: &str) -> Result<Session> {
         return cuda.map_err(|e| e.context(NO_GPU));
     }
     #[cfg(all(windows, not(feature = "cuda")))]
-    Session::builder()
-        .map_err(ort_err)?
+    session_builder()?
         .with_execution_providers([
             DirectML::default().build(),
             CPU::default().build(),
@@ -1004,6 +1008,12 @@ fn session(bytes: &[u8], what: &str) -> Result<Session> {
 mod tests {
     use super::{trunk_key, BundleFile, Manifest};
     use std::path::PathBuf;
+
+    #[test]
+    fn session_builders_can_be_recreated_between_drafts() {
+        drop(super::session_builder().unwrap());
+        drop(super::session_builder().unwrap());
+    }
 
     fn fixture() -> BundleFile {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/manifest.json");

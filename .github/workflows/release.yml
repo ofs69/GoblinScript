@@ -135,6 +135,7 @@ jobs:
           # Windows, which names nothing at all. Do not lower these.
           CUDART_VER: 12.9.79
           CUBLAS_VER: 12.9.2.10
+          CURAND_VER: 10.3.10.19
           CUDNN_VER: 9.10.2.21
         run: |
           set -eu
@@ -144,11 +145,15 @@ jobs:
           cat wanted
           if [ "$RUNNER_OS" = "Windows" ]; then plat=windows-x86_64; ext=zip
           else plat=linux-x86_64; ext=tar.xz; fi
-          for u in \
-            "$CUDA_REDIST/cuda_cudart/$plat/cuda_cudart-$plat-$CUDART_VER-archive.$ext" \
-            "$CUDA_REDIST/libcublas/$plat/libcublas-$plat-$CUBLAS_VER-archive.$ext" \
+          archives=(
+            "$CUDA_REDIST/cuda_cudart/$plat/cuda_cudart-$plat-$CUDART_VER-archive.$ext"
+            "$CUDA_REDIST/libcublas/$plat/libcublas-$plat-$CUBLAS_VER-archive.$ext"
             "$CUDNN_REDIST/cudnn/$plat/cudnn-$plat-${CUDNN_VER}_cuda12-archive.$ext"
-          do
+          )
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            archives+=("$CUDA_REDIST/libcurand/$plat/libcurand-$plat-$CURAND_VER-archive.$ext")
+          fi
+          for u in "${archives[@]}"; do
             echo "fetching $(basename "$u")"
             curl -fsSL -o "nvidia/a.$ext" "$u"
             case $ext in
@@ -158,7 +163,7 @@ jobs:
             rm "nvidia/a.$ext"
             # Take only what is wanted, then drop the rest: these archives hold
             # several GB the zips have no use for, and the runner's disk is not
-            # large enough to keep three of them unpacked at once.
+            # large enough to keep all of them unpacked at once.
             while read -r lib; do
               f=$(find nvidia -name "$lib" -print -quit)
               # `-L` reads THROUGH the symlink, so `libcudnn.so.9` lands as one
@@ -172,11 +177,8 @@ jobs:
           ls -l cuda-libs
           du -sh cuda-libs
 
-      # Microsoft's own ONNX Runtime, which every CUDA build links and ships.
-      # The `ort` crate downloads a runtime of its own, and that one is what
-      # the DirectML zip uses -- but its CUDA provider is compiled for sm_75,
-      # sm_80 and sm_90 with NO PTX, so it has no kernel for a Blackwell card
-      # and nothing to build one from. Microsoft's covers sm_61 to sm_120.
+      # Use Microsoft's CUDA 12 packages on both platforms for sm_120a
+      # (RTX 50 series). DirectML uses the runtime downloaded by ort-sys.
       #
       # ORT_LIB_LOCATION is the variable cargo itself reads, and `xtask` packs
       # what it points at, so a zip can only carry the runtime its binary was
@@ -184,7 +186,7 @@ jobs:
       - name: Fetch Microsoft's ONNX Runtime
         shell: bash
         env:
-          ORT_VER: 1.28.1
+          ORT_VER: 1.31.1
         run: |
           set -eu
           mkdir -p ort

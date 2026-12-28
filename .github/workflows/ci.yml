@@ -51,17 +51,13 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
 
-      # Off Windows there is ONE runtime a build can link: Microsoft's own
-      # `gpu_cuda12` package, which is also what every Linux zip carries. The
-      # `ort` crate publishes no Linux prebuilt for this feature set, and its
-      # own CUDA provider reaches no Blackwell card, so a bare `cargo build`
-      # here would check a build that nobody ships. The version is PAIRED to
-      # the crate: ort-sys rc.13 carries the bindings for 1.28.
+      # Link the same CUDA 12 package the Linux release uses for RTX 50
+      # support. Keep the minor version aligned with ort-sys rc.15 (API 31).
       - name: Fetch Microsoft's ONNX Runtime
         if: runner.os == 'Linux'
         shell: bash
         env:
-          ORT_VER: 1.28.1
+          ORT_VER: 1.31.1
         run: |
           set -eu
           mkdir -p ort

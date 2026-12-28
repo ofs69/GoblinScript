@@ -159,13 +159,16 @@ pub fn system(p: &Post, cache_root: &std::path::Path, ffmpeg_version: Option<&st
 
     // 8 GB is the floor the goblins are documented to want. Below it the app
     // still runs -- this is the line that explains why it struggled, not a gate.
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let total = sys.total_memory();
-    let status = if total < 8 * 1024 * 1024 * 1024 { Status::Warn } else { Status::Ok };
-    p.memory(total / 1024, status);
-    if matches!(status, Status::Warn) {
-        p.note("under 8 GB of system memory -- long videos may struggle");
+    if let Ok(mut sys) = sysinfo::System::new() {
+        sys.refresh_memory();
+        let total = sys.total_memory();
+        let status = if total < 8 * 1024 * 1024 * 1024 { Status::Warn } else { Status::Ok };
+        p.memory(total / 1024, status);
+        if matches!(status, Status::Warn) {
+            p.note("under 8 GB of system memory -- long videos may struggle");
+        }
+    } else {
+        p.line("Memory test", "unavailable", Status::Warn);
     }
 
     // Resumable work is the one line here a user may need to act on: a cache

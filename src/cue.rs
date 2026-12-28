@@ -127,7 +127,7 @@ fn speak(rx: &Receiver<Cue>, out: &mut impl Out) {
 /// The device, held only while something sounds: the one in use may be another
 /// by the next time.
 #[derive(Default)]
-struct Speaker(Option<(rodio::Sink, rodio::OutputStream)>);
+struct Speaker(Option<(rodio::Player, rodio::MixerDeviceSink)>);
 
 impl Out for Speaker {
     /// While the band plays, a cue comes in on its beat.
@@ -145,9 +145,12 @@ impl Out for Speaker {
             sound::Volume::Loud => 1.0,
         };
         let samples: Vec<f32> = render(cue).into_iter().map(|s| s * level).collect();
-        let Ok((stream, handle)) = rodio::OutputStream::try_default() else { return };
-        let Ok(sink) = rodio::Sink::try_new(&handle) else { return };
-        sink.append(rodio::buffer::SamplesBuffer::new(2, RATE as u32, samples));
+        let Ok(mut stream) = rodio::DeviceSinkBuilder::open_default_sink() else { return };
+        stream.log_on_drop(false);
+        let sink = rodio::Player::connect_new(stream.mixer());
+        let stereo = rodio::ChannelCount::new(2).unwrap();
+        let rate = rodio::SampleRate::new(RATE as u32).unwrap();
+        sink.append(rodio::buffer::SamplesBuffer::new(stereo, rate, samples));
         self.0 = Some((sink, stream));
     }
     fn ringing(&self) -> bool {

@@ -1047,7 +1047,7 @@ mod tests {
         // a stream into an output is what goes out of it
         let ear = dev
             .build_input_stream(
-                &cfg,
+                cfg,
                 move |d: &[f32], _: &_| p.lock().unwrap().push((Instant::now(), d.iter().fold(0.0, |m, v| m.max(v.abs())))),
                 |e| eprintln!("{e}"),
                 None,

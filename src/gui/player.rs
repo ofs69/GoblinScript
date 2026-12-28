@@ -480,15 +480,15 @@ struct Pour {
 }
 
 impl Iterator for Pour {
-    type Item = i16;
-    fn next(&mut self) -> Option<i16> {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
         loop {
             if let Some(s) = self.buf.next() {
-                return Some(s);
+                return Some(f32::from(s) / 32768.0);
             }
             match self.rx.try_recv() {
                 Ok(v) => self.buf = v.into_iter(),
-                Err(mpsc::TryRecvError::Empty) => return Some(0),
+                Err(mpsc::TryRecvError::Empty) => return Some(0.0),
                 Err(mpsc::TryRecvError::Disconnected) => return None,
             }
         }
@@ -496,14 +496,14 @@ impl Iterator for Pour {
 }
 
 impl rodio::Source for Pour {
-    fn current_frame_len(&self) -> Option<usize> {
+    fn current_span_len(&self) -> Option<usize> {
         None
     }
-    fn channels(&self) -> u16 {
-        2
+    fn channels(&self) -> rodio::ChannelCount {
+        rodio::ChannelCount::new(2).unwrap()
     }
-    fn sample_rate(&self) -> u32 {
-        RATE
+    fn sample_rate(&self) -> rodio::SampleRate {
+        rodio::SampleRate::new(RATE).unwrap()
     }
     fn total_duration(&self) -> Option<Duration> {
         None
@@ -527,12 +527,13 @@ fn sound(sh: &Shared) {
         silent(sh);
         return;
     };
-    let Ok((_stream, out)) = rodio::OutputStream::try_default() else {
+    let Ok(mut out) = rodio::DeviceSinkBuilder::open_default_sink() else {
         silent(sh);
         return;
     };
+    out.log_on_drop(false);
     let mut beat = 0;
-    let mut playing: Option<(rodio::Sink, Child)> = None;
+    let mut playing: Option<(rodio::Player, Child)> = None;
     loop {
         let (want, at, rate) = {
             let mut st = sh.st.lock().unwrap();
@@ -563,7 +564,7 @@ fn sound(sh: &Shared) {
             }
             (beat, st.base, st.rate)
         };
-        playing = pour(&src, t0 + at, rate, &out);
+        playing = pour(&src, t0 + at, rate, out.mixer());
         let mut st = sh.st.lock().unwrap();
         if st.beat == want {
             st.heard = want;
@@ -585,8 +586,8 @@ fn pour(
     src: &std::path::Path,
     ms: f64,
     rate: f64,
-    out: &rodio::OutputStreamHandle,
-) -> Option<(rodio::Sink, Child)> {
+    out: &rodio::mixer::Mixer,
+) -> Option<(rodio::Player, Child)> {
     let mut child = crate::proc::command("ffmpeg")
         .args(["-nostdin", "-loglevel", "error", "-ss", &format!("{:.4}", ms / 1000.0)])
         .arg("-i")
@@ -616,12 +617,12 @@ fn pour(
         }
     });
     let some = ready.recv_timeout(SOUND_WAIT).unwrap_or(false);
-    let sink = some.then(|| rodio::Sink::try_new(out).ok()).flatten();
-    let Some(sink) = sink else {
+    if !some {
         let _ = child.kill();
         let _ = child.wait();
         return None;
-    };
+    }
+    let sink = rodio::Player::connect_new(out);
     sink.pause();
     sink.append(Pour { rx, buf: Vec::new().into_iter() });
     Some((sink, child))
@@ -630,6 +631,16 @@ fn pour(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_audio_normalizes_pcm_and_plays_silence_while_waiting() {
+        let (tx, rx) = mpsc::channel();
+        let mut audio = Pour { rx, buf: Vec::new().into_iter() };
+        assert_eq!(audio.next(), Some(0.0));
+        tx.send(vec![i16::MIN, 0, 16384, i16::MAX]).unwrap();
+        drop(tx);
+        assert_eq!(audio.collect::<Vec<_>>(), [-1.0, 0.0, 0.5, 32767.0 / 32768.0]);
+    }
 
     #[test]
     fn slow_speeds_are_split_into_what_atempo_takes() {
