@@ -32,10 +32,22 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag with a draft release
+        required: true
+        type: string
+      platform:
+        description: Package to rebuild
+        type: choice
+        required: true
+        options: [windows, linux]
 
 env:
   CARGO_TERM_COLOR: always
   GH_TOKEN: ${{ github.token }}
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -45,35 +57,45 @@ jobs:
   # race each other to create it.
   release:
     runs-on: ubuntu-24.04
+    outputs:
+      runners: ${{ steps.targets.outputs.runners }}
     steps:
-      - uses: actions/checkout@v4
       - name: Ensure the release exists
+        if: github.event_name == 'push'
         run: |
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-                 --draft --title "$GITHUB_REF_NAME" \
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+                 --verify-tag --draft --title "$RELEASE_TAG" \
                  --notes "Draft made by the release workflow. Write the notes, then publish."
+
+      - name: Choose both platforms for a new tag or one for a draft rebuild
+        id: targets
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$ ]]
+            test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          fi
+          case "$PLATFORM" in
+            windows) echo 'runners=["windows-latest"]' ;;
+            linux)   echo 'runners=["ubuntu-24.04"]' ;;
+            "")      echo 'runners=["windows-latest","ubuntu-24.04"]' ;;
+            *)       exit 1 ;;
+          esac >> "$GITHUB_OUTPUT"
 
   build:
     needs: release
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Windows packs two: the DirectML zip everyone can run, and the CUDA
-          # zip that NVIDIA owners can take instead.
-          - os: windows-latest
-            dist: --cuda
-            bundle: bundle.zip
-          # The prebuilt ONNX Runtime for Linux links against glibc 2.38 and
-          # the libstdc++ of GCC 13, so 24.04 is the oldest runner that links
-          # it, and the binary asks for that floor at run time.
-          - os: ubuntu-24.04
-            dist: ""
-            bundle: bundle.zip
+        os: ${{ fromJSON(needs.release.outputs.runners) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A manual run uses the workflow on main but builds the tagged source.
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Linux build packages
         if: runner.os == 'Linux'
@@ -95,22 +117,22 @@ jobs:
         shell: bash
         run: |
           ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ "v$ver" = "$GITHUB_REF_NAME" ] \
-            || { echo "Cargo.toml says $ver, the tag says $GITHUB_REF_NAME"; exit 1; }
+          [ "v$ver" = "$RELEASE_TAG" ] \
+            || { echo "Cargo.toml says $ver, the tag says $RELEASE_TAG"; exit 1; }
 
       - name: Fetch the build inputs
         shell: bash
         run: |
           gh release download bundle --repo "$GITHUB_REPOSITORY" \
-            --pattern "${{ matrix.bundle }}" --pattern music.zip --dir inputs
+            --pattern bundle.zip --pattern music.zip --dir inputs
           # the pin file is LF by .gitattributes; a CR from any checkout
           # setting would make every name miss, so it is stripped regardless
           tr -d '\r' < bundle.sha256 > inputs/pins
-          (cd inputs && grep -q "${{ matrix.bundle }}" pins \
+          (cd inputs && grep -q 'bundle\.zip$' pins \
              && sha256sum -c --ignore-missing pins)
           mkdir -p bundle music
-          unzip -q "inputs/${{ matrix.bundle }}" -d bundle
-          unzip -q inputs/music.zip -d music
+          python -m zipfile -e inputs/bundle.zip bundle
+          python -m zipfile -e inputs/music.zip music
           ls bundle music
 
       # NVIDIA's redistributable runtime, which every CUDA zip carries beside
@@ -157,7 +179,7 @@ jobs:
             echo "fetching $(basename "$u")"
             curl -fsSL -o "nvidia/a.$ext" "$u"
             case $ext in
-              zip) unzip -q "nvidia/a.zip" -d nvidia ;;
+              zip) python -m zipfile -e nvidia/a.zip nvidia ;;
               tar.xz) tar -xf "nvidia/a.tar.xz" -C nvidia ;;
             esac
             rm "nvidia/a.$ext"
@@ -193,7 +215,7 @@ jobs:
           base=https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VER
           if [ "$RUNNER_OS" = "Windows" ]; then
             curl -fsSL -o ort/a.zip "$base/onnxruntime-win-x64-gpu_cuda12-$ORT_VER.zip"
-            unzip -q ort/a.zip -d ort
+            python -m zipfile -e ort/a.zip ort
           else
             curl -fsSL -o ort/a.tgz "$base/onnxruntime-linux-x64-gpu_cuda12-$ORT_VER.tgz"
             tar -xzf ort/a.tgz -C ort
@@ -209,10 +231,13 @@ jobs:
           ls "$(cd ort/onnxruntime-*/lib && pwd)"
 
       - name: Pack
-        run: cargo xtask dist ${{ matrix.dist }}
+        run: cargo xtask dist ${{ runner.os == 'Windows' && '--cuda' || '' }}
 
       - name: Attach the zips to the release
         shell: bash
         run: |
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             dist/goblinscript-*.zip
