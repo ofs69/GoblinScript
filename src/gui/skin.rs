@@ -413,8 +413,11 @@ impl Skin {
 
     /// A narrow raised rim to carry a recessed list above the screen.
     pub fn popup_frame(&self) -> Div {
+        let mut shade = proud(self.panel2);
+        shade.extend(lifted());
         div().relative().occlude().p(px(3.0)).rounded(px(ROUND))
-            .bg(self.panel2).shadow(proud(self.panel2))
+            .bg(sheen(self.panel2, 0.05, 0.12)).shadow(shade)
+            .child(grained())
     }
 
     /// Where content lies: files, pictures, lines.
@@ -536,9 +539,22 @@ impl Skin {
             return self.press(id, Tone::Plain);
         }
         self.reach(div().measured(id), down())
-            .relative().pt(px(1.0)).flex().items_center().gap(px(GAP)).cursor_pointer()
+            .relative().top(px(1.0)).flex().items_center().gap(px(GAP)).cursor_pointer()
             .rounded(px(ROUND)).border_1().border_color(self.edge)
             .bg(mix(self.panel2, self.shade, 0.4)).shadow(down())
+    }
+
+    /// A part of a list's row that is pressed by itself: it goes down like a key.
+    pub fn row_key(&self, id: impl Into<ElementId>) -> Stateful<Div> {
+        let held = mix(self.panel2, self.shade, 0.4);
+        self.reach(div().measured(id), Vec::new()).h_full().flex().items_center().cursor_pointer().rounded(px(1.0))
+            .active(move |s| s.bg(held).shadow(down()))
+    }
+
+    /// The row that is chosen: a key standing out of the list's well.
+    pub fn chosen(&self, row: Stateful<Div>) -> Stateful<Div> {
+        row.rounded(px(1.0)).bg(sheen(self.panel2, SHEEN.0, SHEEN.1))
+            .shadow(vec![cast(0.0, 1.0, 0.0, fade(rgb(0xffffff), 0.28)).inset()])
     }
 
     /// A button that does not ask to be pressed: the way back, the second

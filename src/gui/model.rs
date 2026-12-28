@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::{div, point, prelude::*, Anchor, App, Bounds, Context, Div, Global, Pixels, SharedString};
 
-use super::skin::{mark, px, Icon, Mark, Skin, CTL, FIELD, GAP, PAD, ROW};
+use super::skin::{fade, mark, px, raw, Icon, Mark, Skin, CTL, FIELD, GAP, PAD, ROW};
 use super::{tip, Measured, Screen};
 use crate::{settings::Settings, t};
 
@@ -73,12 +73,15 @@ impl Picker {
                 cx.notify();
             }));
         let bounds = self.bounds.clone();
-        let field = div().relative().flex_none().w(px(FIELD)).h(px(CTL)).child(button)
+        // measured around the key, whose own bounds move when it is pressed
+        let field = div().relative().flex_none().w(px(FIELD)).h(px(CTL)).child(div().size_full().child(button))
             .on_children_prepainted(move |children, _, _| bounds.set(children[0]));
         if !self.open {
             return field;
         }
-        let at = self.bounds.get();
+        // where the key stands while it is down
+        let mut at = self.bounds.get();
+        at.origin.y += px(1.0);
         let frame = sk.popup_frame().w(px(FIELD))
             .on_mouse_down_out(cx.listener(move |v, e: &gpui::MouseDownEvent, _, cx| {
                 if !at.contains(&e.position) {
@@ -87,14 +90,16 @@ impl Picker {
                 }
             }));
         let mut list = sk.slot().measured("model-list").w_full().flex().flex_col()
-            .max_h(px(8.0 * ROW + 2.0)).overflow_y_scroll();
+            .p(px(2.0) - raw(1.0)).max_h(px(8.0 * ROW + 4.0)).overflow_y_scroll();
+        // lets the light on the chosen row through
+        let hot = fade(sk.edge, 0.25);
         for (i, name) in order {
             let on = favorite == Some(name);
             let chosen = name == current;
             let target = name.clone();
-            let toggle = sk.reach(div().measured(SharedString::from(format!("favorite-{i}"))), Vec::new())
-                .w(px(40.0)).h_full().flex_none().flex().items_center().justify_center().cursor_pointer()
-                .hover(|s| s.bg(sk.panel2)).child(star(on))
+            let toggle = sk.row_key(SharedString::from(format!("favorite-{i}")))
+                .w(px(ROW)).flex_none().justify_center()
+                .hover(|s| s.bg(hot)).child(star(on))
                 .tooltip(tip(if on { t!("model.unstar") } else { t!("model.star") }))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let mut settings = Settings::load();
@@ -104,8 +109,8 @@ impl Picker {
                     cx.notify();
                 }));
             let target = name.clone();
-            let pick = sk.reach(div().measured(SharedString::from(format!("model-{i}"))), Vec::new())
-                .flex_1().min_w_0().flex().items_center().h_full().gap(px(GAP)).pr(px(PAD)).cursor_pointer()
+            let pick = sk.row_key(SharedString::from(format!("model-{i}")))
+                .flex_1().min_w_0().gap(px(GAP)).pl(px(GAP)).pr(px(PAD))
                 .child(label(name)).children(chosen.then(|| sk.icon(Icon::Check).text_color(sk.hi_bright)))
                 .tooltip(tip(name.clone()))
                 .on_click(cx.listener(move |v, _, window, cx| {
@@ -118,7 +123,7 @@ impl Picker {
                 }));
             let row = div().id(("model-row", i)).flex().flex_none().items_center().h(px(ROW)).w_full()
                 .when(!chosen, |s| s.hover(|s| s.bg(sk.panel)))
-                .when(chosen, |s| sk.here(s).bg(sk.panel2));
+                .when(chosen, |s| sk.chosen(s));
             list = list.child(row.child(toggle).child(pick));
         }
         field.child(gpui::deferred(

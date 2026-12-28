@@ -1517,6 +1517,8 @@ impl Render for Den {
         // where they are whatever is highlighted
         // Keep Start visible while the options scroll.
         let options = div().measured("options").flex().flex_col().min_h_0().gap(px(PAD)).overflow_y_scroll()
+            // room for the side and shadow of the last key, out of the gap below
+            .pb(px(GAP)).mb(px(-GAP))
             .children((away > 0 && !self.tray).then(|| {
                 sk.quiet("away", t!("den.elsewhere", k = away)).ml(px(-GAP)).self_start().text_color(sk.hi_bright).on_click(act(cx, "tray"))
             }))
