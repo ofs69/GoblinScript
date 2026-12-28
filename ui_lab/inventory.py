@@ -102,6 +102,7 @@ HOSTS = {
             ("options", "den.scroll.options", "options")],
     "mod": [("help", "root.help.bench", "help"), ("lots", "files.scroll", "lots"),
             ("files-card", "files.scroll.card", "files-card")],
+    "model": [("models", "den.scroll.models", "model-list")],
 }
 SCROLL = re.compile(r"(?:\.overflow_(?:[xy]_)?scroll|\buniform_list)\s*\(")
 

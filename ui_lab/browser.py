@@ -29,6 +29,11 @@ den("options", "click:cropedit den.edit=false", "click:autocrop den.crop=false",
     "click:autocrop den.crop=true", "click:cropedit den.edit=true")
 den("model", "click:model", "click:model-1 den.model=Birch", "click:model", "click:model-0 den.model=Atlas", "click:model", "click:model-1",
     "click:autocrop", "key:space", "click:start queue.opts.model=Birch queue.opts.autocrop=false")
+den("scroll.models", "click:model", "wheel:model-list:.5:.5:-400 den.model=Atlas",
+    "click:model-11 den.model=Cedar-11", fixture="small.models",
+    why="Reach and choose the last model when the list is taller than the popup.")
+den("model.outside", "click:model", "click:every den.picked=6 den.model=Atlas",
+    "click:model", "click:model-1 den.model=Birch")
 den("favorite", "click:model", "click:favorite-1 settings.favorite=Birch den.model=Atlas",
     "click:favorite-0 settings.favorite=Atlas den.model=Atlas", "click:favorite-0 settings.favorite=null den.model=Atlas",
     "click:favorite-1", "key:escape den.model=Atlas", "click:model", "click:model-0 settings.favorite=Birch den.model=Atlas",

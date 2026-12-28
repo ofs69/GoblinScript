@@ -437,7 +437,8 @@ impl Skin {
     }
 
     pub fn button(&self, id: impl Into<ElementId>, s: impl Into<Words>, tone: Tone) -> Stateful<Div> {
-        self.press(id, tone).h(px(CTL)).px(px(PAD)).text_color(self.on(tone)).children(self.words(s))
+        let button = self.press(id, tone).h(px(CTL)).px(px(PAD)).text_color(self.on(tone));
+        self.named_button(button, s.into())
     }
 
     /// A button that is one sign: all of them the same width.
@@ -470,7 +471,12 @@ impl Skin {
 
     /// The one thing a side column ends in, as wide as the column.
     pub fn main(&self, id: impl Into<ElementId>, s: impl Into<Words>, tone: Tone) -> Stateful<Div> {
-        self.press(id, tone).h(px(36.0)).w_full().justify_center().text_color(self.on(tone)).children(self.words(s))
+        let button = self.press(id, tone).h(px(36.0)).w_full().justify_center().text_color(self.on(tone));
+        self.named_button(button, s.into())
+    }
+
+    fn named_button(&self, button: Stateful<Div>, words: Words) -> Stateful<Div> {
+        button.role(gpui::Role::Button).aria_label(words.1.clone()).children(self.words(words))
     }
 
     /// What a control says, its icon first.
@@ -539,7 +545,7 @@ impl Skin {
     /// thought, the thing one looks for only when it is wanted.
     pub fn quiet(&self, id: impl Into<ElementId>, s: impl Into<Words>) -> Stateful<Div> {
         let (hot, ground) = (self.ink, self.panel2);
-        self.reach(div().measured(id), Vec::new())
+        let button = self.reach(div().measured(id), Vec::new())
             .flex()
             .flex_none()
             .items_center()
@@ -550,8 +556,8 @@ impl Skin {
             .text_color(self.ink_soft)
             .hover(move |d| d.bg(ground).text_color(hot))
             .active(move |d| d.bg(ground).shadow(down()))
-            .gap(px(GAP))
-            .children(self.words(s))
+            .gap(px(GAP));
+        self.named_button(button, s.into())
     }
 
     /// The front of a drawer, as wide as its column: what is in it, and whether

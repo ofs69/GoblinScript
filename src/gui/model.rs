@@ -34,13 +34,36 @@ impl Picker {
         picker: fn(&mut V) -> &mut Picker, select: fn(&mut V, String),
     ) -> Div {
         let favorite = cx.global::<Favorite>().0.as_deref();
+        let first = if self.open { self.first.as_deref() } else { favorite };
+        let mut order: Vec<_> = names.iter().enumerate().collect();
+        order.sort_by_key(|(_, n)| first != Some(n.as_str()));
+        let at = order.iter().position(|(_, n)| n.as_str() == current);
+        let previous = at.and_then(|i| i.checked_sub(1)).map(|i| order[i].1.clone());
+        let next = order.get(at.map_or(0, |i| i + 1)).map(|(_, n)| (*n).clone());
         let label = |name: &str| sk.text(name.to_owned()).min_w_0().flex_1().overflow_hidden().text_ellipsis();
         let star = |on| sk.plain(if on { "\u{2605}" } else { "\u{2606}" })
             .text_size(px(18.0)).text_color(if on { sk.warn } else { sk.ink_soft });
         let button = sk.dropdown("model", self.open).w_full().h_full().px(px(GAP))
+            .role(gpui::Role::Button).aria_label(format!("{}: {current}", t!("bench.script")))
             .children((favorite == Some(current)).then(|| star(true)))
             .child(label(current))
             .child(mark(if self.open { Mark::Up } else { Mark::Down }, sk.ink))
+            .on_key_down(cx.listener(move |v, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.modifiers.modified() {
+                    return;
+                }
+                let target = match e.keystroke.key.as_str() {
+                    "left" => &previous,
+                    "right" => &next,
+                    _ => return,
+                };
+                if let Some(name) = target {
+                    picker(v).close();
+                    select(v, name.clone());
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
             .on_click(cx.listener(move |v, _, _, cx| {
                 let menu = picker(v);
                 if !menu.close() {
@@ -65,8 +88,6 @@ impl Picker {
             }));
         let mut list = sk.slot().measured("model-list").w_full().flex().flex_col()
             .max_h(px(8.0 * ROW + 2.0)).overflow_y_scroll();
-        let mut order: Vec<_> = names.iter().enumerate().collect();
-        order.sort_by_key(|(_, n)| self.first.as_ref() != Some(*n));
         for (i, name) in order {
             let on = favorite == Some(name);
             let chosen = name == current;

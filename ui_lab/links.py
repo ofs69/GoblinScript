@@ -25,6 +25,7 @@ CLICKS = {
     "mod.files_card": "files.broken.one files.breakdown files.close files.close files.empty files.folder",
     "mod.leaving_card": "root.stay.stay root.quit",
     "mod.render": "root.tabs root.tabs root.tabs root.escape startup.retry startup.skip",
+    "model.field": "den.model den.favorite bench.model",
     "skin.choice": "root.translate",
 }
 TIPS = {
@@ -36,7 +37,8 @@ TIPS = {
     "board.card": "board.free board.details board.recrop",
     "board.head": "board.next board.hold",
     "board.counts": "board.kind-0 board.files board.clear",
-    "board.row": "board.sign-0",
+    "board.row": "board.sign-0 board.speed-2",
+    "model.field": "den.favorite-1 den.model-1",
     "crop.render": "crop.shot- crop.shot+ crop.goblin crop.rest",
     "den.render": "den.tray den.files den.link den.every den.vr den.overwrite den.autocrop den.cropedit den.start den.undo",
     "den.tray": "den.unpick den.held-0 den.held-1",
@@ -45,6 +47,9 @@ TIPS = {
     "mod.render": "root.board",
 }
 OTHER = {
+    "model.field.on_children_prepainted": "den.scroll.models",
+    "model.field.on_key_down": "knobs.focus",
+    "model.field.on_mouse_down_out": "den.model.outside",
     "aim.render.on_key_down": "aim.focus",
     "aim.render.surface": "aim.hfov aim.turn aim.scrub aim.pano",
     "bench.gauge.surface": "bench.gauge",

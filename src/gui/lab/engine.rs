@@ -9,7 +9,14 @@ impl Engine {
         } else if has("waking") {
             Goblin::Waking
         } else {
-            Goblin::Up(Arc::new(Bundle::lab()))
+            let mut bundle = Bundle::lab();
+            if has("models") {
+                let packs = &mut Arc::make_mut(&mut bundle.file).packs;
+                for i in 2..12 {
+                    packs.insert(format!("Cedar-{i:02}"), serde_json::Value::Null);
+                }
+            }
+            Goblin::Up(Arc::new(bundle))
         };
         if has("reopen") && engine.ledger().is_file() {
             engine.recall();
