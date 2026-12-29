@@ -478,6 +478,12 @@ pub fn transcode(
 /// this chain -- so every backend writes the same file by the same route.
 fn norm_filter(spec: &Transcode, vr: Option<&crate::vr::Config>, hw: Option<&str>) -> String {
     let mut vf = format!("fps={}", spec.fps);
+    // View changes are timed from the start of the clip. A video that starts
+    // late is filled up from there, so frame N is at N / fps and the picture
+    // stays where the source has it.
+    if vr.is_some_and(|v| !v.jumps(spec.fps).is_empty()) {
+        vf.push_str(":start_time=0");
+    }
     if let Some(surface) = hw {
         vf.push_str(&format!(",hwdownload,format={surface}"));
         // Both surfaces have the same 4:2:0 alignment as the planar pin.
@@ -1167,6 +1173,31 @@ mod tests {
                 assert_eq!(actual[a..z], reference[a..z], "{surface:?}, frames {a}..{z}");
             }
         }
+    }
+
+    /// Several views must not move a video that starts behind its audio.
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn timed_views_keep_the_clock_of_a_late_video() {
+        let dir = clock_dir();
+        let src = dir.join("late.mp4");
+        ffmpeg_ok(&["-f", "lavfi", "-i", "sine=d=4", "-itsoffset", "0.5", "-f", "lavfi", "-i", "testsrc2=s=512x256:r=30:d=3",
+            "-map", "1:v", "-map", "0:a", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", src.to_str().unwrap()]);
+        let one = crate::vr::Config::default();
+        let mut two = one.clone();
+        two.split(2000.);
+        two.edit(2000., |c| c.aim.yaw = 60.);
+        let frames = |cfg: &crate::vr::Config, name: &str| {
+            let out = dir.join(name);
+            let vf = norm_filter(&Transcode { height: 90, ..spec() }, Some(cfg), None);
+            ffmpeg_ok(&["-i", src.to_str().unwrap(), "-map", "0:v:0", "-map", "0:a:0", "-vf", &vf,
+                "-c:v", "ffv1", "-c:a", "aac", out.to_str().unwrap()]);
+            let mut dec = Decoder::open(&out, 64, 64, 30.0, None).unwrap();
+            all_frames(&mut |x| dec.next_frame(x))
+        };
+        let (a, b) = (frames(&one, "late-one.mkv"), frames(&two, "late-two.mkv"));
+        assert_eq!(a.len(), b.len());
+        assert_eq!((0..a.len()).find(|&i| a[i] != b[i]), Some(60), "the view changes on frame 60 and nothing else does");
     }
 
     /// Exercise the semi-planar path even on CI without a device. Compare

@@ -377,7 +377,7 @@ impl Board {
                     .child(free),
             );
         }
-        let vr = phase == Phase::Ready && st.cfg.as_ref().is_some_and(|c| !c.skip);
+        let vr = matches!(phase, Phase::Ready | Phase::NeedsCrop | Phase::Failed | Phase::Stopped) && st.cfg.as_ref().is_some_and(|c| !c.skip);
         let (logged, cropped) = (!st.log.is_empty(), st.opts.autocrop);
         drop(st);
 
@@ -434,9 +434,9 @@ impl Board {
         });
         let mut acts = div().flex().flex_col().flex_none().gap(px(GAP)).child(tools);
         if other.is_some() || all.is_some() || vr {
-            acts = acts.child(div().flex().flex_wrap().mx(px(-GAP)).children(other)
+            acts = acts.child(div().flex().flex_wrap().mx(px(-GAP)).children(other).children(all)
                 .children(vr.then(|| sk.quiet("reaim", (Icon::Aim, t!("board.act.reaim")))
-                    .on_click(act(cx, "reaim")))).children(all));
+                    .on_click(act(cx, "reaim")))));
         }
         if let Some(words) = Self::verb(phase) {
             // amber is for what waits, and the bright one for the next thing

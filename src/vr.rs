@@ -356,9 +356,9 @@ impl Config {
             let at = (frame as f64 - 0.5) / fps;
             changes.push(format!("{at:.6} {}", cmds.join(",")));
         }
-        // fps has already set the time base. Reset rotations so successive
-        // changes are absolute, even when only roll or zoom is changed.
-        format!("setpts=N,sendcmd=c='{}',{projection}:reset_rot=1", changes.join(";"))
+        // The fps gate counts from zero (`ffmpeg::norm_filter`). Reset rotations
+        // so successive changes are absolute, even when only roll or zoom is.
+        format!("sendcmd=c='{}',{projection}:reset_rot=1", changes.join(";"))
     }
 
     /// The effective `[t0, t1]` on the source clock, clamped into the video.
@@ -654,6 +654,7 @@ impl Config {
 }
 
 /// `n` frames of the projected eye from `t_ms` on, `fps` apart and `w` wide.
+/// On the render's grid (`Config::frame_time`), they are the render's frames.
 ///
 /// Software decode on purpose: one frame does not amortize setting up a
 /// hardware decoder, and a preview that fails without a word on a fussy driver
@@ -667,14 +668,21 @@ pub fn eyes(clip: &Clip, t_ms: f64, n: usize, fps: f64, w: u32, wanted: &dyn Fn(
         wh => wh,
     };
     let (w, h) = clip.cfg.eye_size(sw, sh, w);
-    let mut vf: Vec<String> = clip.cfg.crop_expr().map(str::to_string).into_iter().collect();
-    if n > 1 {
-        vf.push(format!("fps={fps}"));
-    }
-    vf.push(format!("scale={w}:{h}"));
     let t = t_ms.clamp(0.0, (clip.dur_ms - 1.0).max(0.0));
-    // Seek at or just before the frame PTS, never a rounded millisecond after it.
-    let seek = (t * 1000.).floor() / 1_000_000.;
+    // The render seeks a trim to a whole millisecond and counts from there.
+    let a = clip.cfg.range(clip.dur_ms).0;
+    let (base, t) = if t >= a { (a.round(), t + a.round() - a) } else { (0.0, t) };
+    // The gate shows the last source frame that rounds onto a grid frame, and
+    // that one can lie before `t`. Read a little early and let the same gate
+    // choose, or a 24, 25 or 29.97 fps source previews its next frame. Steps
+    // of 100 ms are exact in every time base, so a tie rounds the same way.
+    let frame = ((t - base) * fps / 1000. + 1e-6).floor().max(0.0);
+    let step = (fps * 0.1).round().max(1.0);
+    let lead = if frame < step { frame } else { step + frame % step };
+    let seek = ((t * 1000. - lead * 1e6 / fps).round() / 1e6).max(0.0);
+    let mut vf = vec![format!("fps={fps}:start_time=0,trim=start_frame={lead}")];
+    vf.extend(clip.cfg.crop_expr().map(str::to_string));
+    vf.push(format!("scale={w}:{h}"));
     let mut c = crate::proc::command("ffmpeg");
     c.args(["-nostdin", "-loglevel", "error"])
         .args(["-ss", &format!("{seek:.6}")])
@@ -690,6 +698,31 @@ pub fn eyes(clip: &Clip, t_ms: f64, n: usize, fps: f64, w: u32, wanted: &dyn Fn(
         .collect();
     anyhow::ensure!(!eyes.is_empty(), "ffmpeg read no frame at {:.1} s", t / 1000.0);
     Ok(eyes)
+}
+
+/// Hard cuts of the source within a quarter second of a frame, in source time.
+pub fn cuts_near(clip: &Clip, t_ms: f64, fps: f64, wanted: &dyn Fn() -> bool) -> Result<Vec<f64>> {
+    let a = clip.cfg.range(clip.dur_ms).0;
+    let here = ((t_ms - a) * fps / 1000.).round() as usize;
+    let reach = (fps * 0.25) as usize;
+    let from = here.saturating_sub(reach + 1);
+    let time = |frame: usize| a + frame as f64 / fps * 1000.;
+    let frames = eyes(clip, time(from), here + reach + 1 - from, fps, 160, wanted)?;
+    Ok(hard_cuts(&frames).into_iter().map(|i| time(from + i)).collect())
+}
+
+/// The frames that share nothing with the one before: far more change than
+/// the motion around them, which the upper quartile of the changes stands for.
+fn hard_cuts(frames: &[Eye]) -> Vec<usize> {
+    let change: Vec<f64> = frames.windows(2).map(|f| {
+        let (a, b) = (f[0].px.chunks_exact(4), f[1].px.chunks_exact(4));
+        let sum: u64 = a.zip(b).flat_map(|(a, b)| (0..3).map(|i| a[i].abs_diff(b[i]) as u64)).sum();
+        sum as f64 / (f[0].w * f[0].h * 3) as f64
+    }).collect();
+    let mut sorted = change.clone();
+    sorted.sort_by(f64::total_cmp);
+    let Some(motion) = sorted.get(sorted.len() * 3 / 4) else { return Vec::new() };
+    (0..change.len()).filter(|&i| change[i] >= 12. && change[i] >= motion * 4.).map(|i| i + 1).collect()
 }
 
 /// The same moment through ffmpeg's own v360, the engine the draft renders
@@ -760,6 +793,70 @@ mod tests {
         let cfg = load(&path).unwrap();
         assert!(cfg.answered() && cfg.shots.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every frame carries its own number, so the preview and the gate of the
+    /// render can be compared by which source frame they show.
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn the_preview_shows_the_frame_the_render_uses() {
+        let dir = std::env::temp_dir().join(format!("gs-frames-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = |args: &[&str]| {
+            let out = crate::proc::command("ffmpeg").args(["-y", "-nostdin", "-v", "error"]).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            out.stdout
+        };
+        let number = |px: &[u8], step: usize| (0..10).map(|i| usize::from(px[(i * 8 + 4) * step] > 127) << i).sum::<usize>();
+        for rate in ["24000/1001", "25", "30000/1001", "30", "60000/1001"] {
+            let src = dir.join("numbered.mp4");
+            let input = format!("color=black:s=80x16:r={rate}:d=12,geq=lum='if(mod(floor(N/pow(2,floor(X/8))),2),235,16)':cb=128:cr=128");
+            ffmpeg(&["-f", "lavfi", "-i", &input, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "4", src.to_str().unwrap()]);
+            for range_ms in [None, Some([1010.4, 11000.])] {
+                let cfg = Config { layout: "mono".into(), range_ms, ..Default::default() };
+                let clip = Clip { name: String::new(), src: src.clone(), sidecar: PathBuf::new(), cfg, dur_ms: 12000., src_w: 80, src_h: 16 };
+                let (a, z) = clip.cfg.range(clip.dur_ms);
+                let (from, long) = (format!("{:.3}", a / 1000.), format!("{:.3}", (z - a) / 1000.));
+                let render = ffmpeg(&["-ss", &from, "-t", &long, "-i", src.to_str().unwrap(),
+                    "-vf", "fps=30:start_time=0", "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
+                for k in (0..290).step_by(17) {
+                    let eye = eyes(&clip, a + k as f64 / 30. * 1000., 1, 30., 80, &|| true).unwrap();
+                    assert_eq!(number(&eye[0].px, 4), number(&render[k * 1280..], 1), "{rate} fps, {range_ms:?}, frame {k}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn a_hard_cut_next_to_a_split_is_found_on_its_frame() {
+        let src = std::env::temp_dir().join(format!("gs-near-{}.mp4", std::process::id()));
+        let out = crate::proc::command("ffmpeg").args(["-y", "-nostdin", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=320x160:r=30:d=2", "-f", "lavfi", "-i", "mandelbrot=s=320x160:r=30"])
+            .args(["-filter_complex", "[1]trim=duration=2[b];[0][b]concat", "-c:v", "libx264", "-preset", "ultrafast"])
+            .arg(&src).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let clip = |range_ms| Clip {
+            name: String::new(), src: src.clone(), sidecar: PathBuf::new(), dur_ms: 4000., src_w: 320, src_h: 160,
+            cfg: Config { layout: "mono".into(), range_ms, ..Default::default() },
+        };
+        let near = |c: &Clip, ms| cuts_near(c, ms, 30., &|| true).unwrap().iter().map(|t| t.round()).collect::<Vec<_>>();
+        for ms in [1800., 2000., 2200.] {
+            assert_eq!(near(&clip(None), ms), [2000.], "split at {ms}");
+        }
+        assert!(near(&clip(None), 1000.).is_empty(), "motion alone is no cut");
+        assert_eq!(near(&clip(Some([1900., 4000.])), 2000.), [2000.]);
+        std::fs::remove_file(src).unwrap();
+    }
+
+    #[test]
+    fn hard_cuts_stand_out_from_motion() {
+        let eyes = |levels: &[u8]| levels.iter().map(|&v| Eye { w: 2, h: 1, px: vec![v; 8] }).collect::<Vec<_>>();
+        assert_eq!(hard_cuts(&eyes(&[10, 12, 14, 90, 92, 94, 96])), [3]);
+        assert!(hard_cuts(&eyes(&[10, 30, 50, 70, 90, 110])).is_empty());
+        assert!(hard_cuts(&eyes(&[10, 10, 10, 18, 18, 18])).is_empty());
+        assert!(hard_cuts(&eyes(&[10])).is_empty());
     }
 
     #[test]

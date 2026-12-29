@@ -34,7 +34,9 @@ pub enum Aimed {
 
 /// A picture somebody waits for.
 enum Ask {
-    Eye { clip: Clip, t: f64 },
+    Eye { clip: Clip, t: f64, fps: f64 },
+    /// Not a picture: the hard cuts around a split.
+    Near { clip: Clip, t: f64, fps: f64 },
     Burst { clip: Clip, t: f64, n: usize },
     Proof { eye: Eye, cfg: Config },
 }
@@ -43,12 +45,14 @@ enum Ask {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Eye,
+    Near,
     Burst,
     Proof,
 }
 
 enum Got {
     Eye(Eye),
+    Near(Vec<f64>),
     Burst(Vec<Eye>),
     Film(usize, Option<Eye>),
     Proof(Vec<u8>),
@@ -87,7 +91,12 @@ impl Lanes {
             }
             self.busy.store(true, Ordering::Relaxed);
             let got = match ask {
-                Ask::Eye { clip, t } => vr::eyes(&clip, t, 1, 1.0, vr::EYE_W, &wanted).map(|mut e| Got::Eye(e.remove(0))),
+                Ask::Eye { clip, t, fps } => vr::eyes(&clip, t, 1, fps, vr::EYE_W, &wanted).map(|mut e| Got::Eye(e.remove(0))),
+                // a split is good without it, so what cannot be read has no cuts
+                Ask::Near { clip, t, fps } => match vr::cuts_near(&clip, t, fps, &wanted) {
+                    Err(e) if !crate::cancel::is_cancel(&e) => Ok(Got::Near(Vec::new())),
+                    cuts => cuts.map(Got::Near),
+                },
                 Ask::Burst { clip, t, n } => vr::eyes(&clip, t, n, vr::BURST_FPS, vr::BURST_W, &wanted).map(Got::Burst),
                 Ask::Proof { eye, cfg } => vr::reference(&eye, &cfg, VIEW.0, VIEW.1, &wanted).map(Got::Proof),
             };
@@ -100,8 +109,8 @@ impl Lanes {
         }
     }
 
-    fn films(&self, rx: &mpsc::Receiver<(u64, Clip)>) {
-        while let Ok((gen, clip)) = rx.recv() {
+    fn films(&self, rx: &mpsc::Receiver<(u64, Clip, f64)>) {
+        while let Ok((gen, clip, fps)) = rx.recv() {
             let wanted = || self.film.load(Ordering::Relaxed) == gen;
             let (a, z) = clip.cfg.range(clip.dur_ms);
             for i in 0..FILM {
@@ -112,7 +121,7 @@ impl Lanes {
                     break;
                 }
                 let t = a + (z - a) * (i as f64 + 0.5) / FILM as f64;
-                let eye = vr::eyes(&clip, t, 1, 1.0, vr::FILM_W, &wanted);
+                let eye = vr::eyes(&clip, clip.cfg.frame_time(t, fps), 1, fps, vr::FILM_W, &wanted);
                 self.put(gen, Got::Film(i, eye.ok().map(|mut e| e.remove(0))));
             }
         }
@@ -151,13 +160,15 @@ pub struct AimView {
     grab: Option<Grab>,
     past: Vec<(f64, Config)>,
     stepped: bool,
+    /// The split just made, and the hard cuts around it once they are known.
+    near: Option<(f64, Vec<f64>)>,
     fps: f64,
     pub again: Option<Config>,
     pub backup: bool,
     pub fresh: bool,
     said: Option<(SharedString, bool)>,
     ask: mpsc::Sender<(u64, Ask)>,
-    ask_film: mpsc::Sender<(u64, Clip)>,
+    ask_film: mpsc::Sender<(u64, Clip, f64)>,
     lanes: Arc<Lanes>,
 }
 
@@ -237,6 +248,7 @@ impl AimView {
             grab: None,
             past: Vec::new(),
             stepped: false,
+            near: None,
             fps,
             again: None,
             backup: false,
@@ -286,11 +298,32 @@ impl AimView {
         let frame = |ms: f64| ((ms - a) * self.fps / 1000.).round() as usize;
         let here = frame(self.t);
         if here == frame(start) || here >= frame(z) { return None; }
-        let marks = self.clip().cfg.shots.iter().filter(|s| s.at_ms > a && s.at_ms < z).map(|s| frame(s.at_ms));
-        let target = crate::boundaries::snap(here, marks, self.fps, self.stepped);
-        let t = self.clip().cfg.shots.iter().find(|s| frame(s.at_ms) == target)
-            .map_or(a + target as f64 / self.fps * 1000., |s| s.at_ms);
+        let t = a + here as f64 / self.fps * 1000.;
         (t > a && t < z).then_some(t)
+    }
+
+    /// Move a split onto the hard cut next to it. The split was made at once,
+    /// so whatever was done to its view in the meantime moves along.
+    fn settle(&mut self, at: f64, cuts: &[f64]) {
+        let (a, z) = self.range();
+        let frame = |ms: f64| ((ms - a) * self.fps / 1000.).round() as usize;
+        let shots = &self.clip().cfg.shots;
+        let Some(i) = shots.iter().position(|s| s.at_ms == at) else { return self.seek(at) };
+        let start = if i == 0 { a } else { shots[i - 1].at_ms.max(a) };
+        let end = shots.get(i + 1).map_or(z, |s| s.at_ms.min(z));
+        let marks = cuts.iter().map(|&c| frame(c)).filter(|&f| f > frame(start) && f < frame(end));
+        let to = crate::boundaries::snap(frame(at), marks, self.fps, false);
+        if to == frame(at) { return self.seek(at); }
+        let to = a + to as f64 / self.fps * 1000.;
+        let cfgs = self.past.iter_mut().map(|p| &mut p.1).chain([&mut self.clips[self.idx].cfg]);
+        for s in cfgs.flat_map(|c| &mut c.shots).filter(|s| s.at_ms == at) {
+            s.at_ms = to;
+        }
+        for p in self.past.iter_mut().filter(|p| p.1.shots.iter().any(|s| s.at_ms == to)) {
+            p.0 = to;
+        }
+        self.keep();
+        self.seek(to);
     }
 
     fn navigate(&mut self, next: bool) {
@@ -333,7 +366,7 @@ impl AimView {
 
     /// Ask for a picture instead of the one that was asked for last.
     fn look(&mut self, kind: Kind, ask: Ask) {
-        (self.round, self.said, self.asking) = (None, None, Some(kind));
+        (self.round, self.said, self.asking, self.near) = (None, None, Some(kind), None);
         let gen = self.lanes.look.fetch_add(1, Ordering::Relaxed) + 1;
         #[cfg(feature = "ui-lab")]
         self.lab_reply(gen, &ask);
@@ -346,7 +379,7 @@ impl AimView {
     }
     fn fetch_eye(&mut self) {
         let t = self.clip().cfg.frame_time(self.t, self.fps);
-        let ask = Ask::Eye { clip: self.clip().clone(), t };
+        let ask = Ask::Eye { clip: self.clip().clone(), t, fps: self.fps };
         self.look(Kind::Eye, ask);
     }
     fn fetch_film(&mut self) {
@@ -356,7 +389,7 @@ impl AimView {
         for i in 0..FILM {
             self.lanes.put(gen, Got::Film(i, Some(self.lab_cell(i))));
         }
-        let _ = self.ask_film.send((gen, self.clip().clone()));
+        let _ = self.ask_film.send((gen, self.clip().clone(), self.fps));
     }
 
     fn pick_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,6 +416,7 @@ impl AimView {
                     self.eye = Some(eye);
                     (self.said, self.stale) = (None, true);
                 }
+                Got::Near(cuts) => self.near = Some((self.t, cuts)),
                 Got::Burst(b) => {
                     (self.burst, self.round) = (b, Some(Instant::now()));
                     self.said = Some((t!("aim.st.burstlooping").into(), false));
@@ -393,6 +427,10 @@ impl AimView {
                 }
                 Got::Error(e) => self.said = Some((e.into(), true)),
             }
+        }
+        // not under a hand that is still turning the view
+        if let Some((at, cuts)) = self.near.take_if(|_| self.grab.is_none()) {
+            self.settle(at, &cuts);
         }
     }
 
@@ -648,8 +686,13 @@ impl Screen for AimView {
             "shot-" | "shot+" => self.navigate(id == "shot+"),
             "split" => {
                 if let Some(t) = self.split_time() {
+                    let exact = self.stepped;
                     self.seek(t);
                     self.modify(true, |c| c.split(t));
+                    if !exact {
+                        let ask = Ask::Near { clip: self.clip().clone(), t, fps: self.fps };
+                        self.look(Kind::Near, ask);
+                    }
                 }
             }
             "join" => {
@@ -678,7 +721,7 @@ impl Screen for AimView {
             "proof" => {
                 if self.proving {
                     self.never_mind();
-                } else if let Some(eye) = self.eye.clone().filter(|_| self.asking != Some(Kind::Eye)) {
+                } else if let Some(eye) = self.eye.clone().filter(|_| !matches!(self.asking, Some(Kind::Eye | Kind::Near))) {
                     let ask = Ask::Proof { eye, cfg: self.selected() };
                     self.look(Kind::Proof, ask);
                     self.proving = true;
@@ -914,7 +957,7 @@ impl Render for AimView {
         let said = self.said.as_ref().map(|(s, bad)| super::snack(&sk, s.clone(), None).when(*bad, |d| d.border_color(sk.danger))
             .children(self.asking.map(|_| div().w(px(80.0)).flex_none().child(super::demo::wait("aim", Duration::ZERO, &sk, cx)))));
         // the frame looked for: what is there stays under it until it comes
-        let coming = (self.asking == Some(Kind::Eye)).then(|| super::demo::awaited("eye", &sk, cx));
+        let coming = matches!(self.asking, Some(Kind::Eye | Kind::Near)).then(|| super::demo::awaited("eye", &sk, cx));
         let warning = (past > 0.005).then(|| {
             sk.prose(t!("aim.pastedge", pct = format!("{:.0}", past * 100.0)))
                 .measured("past-edge").text_color(sk.warn).flex_none().mx(px(PAD)).mb(px(GAP))

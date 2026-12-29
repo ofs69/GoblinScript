@@ -90,7 +90,8 @@ shot. The lens, projection, eye layout and trim apply to the whole video.
 On either screen, seek and press **C** to split. Both shots start with the
 same framing. **Delete** joins the selected shot to the previous one and
 keeps the earlier framing. **Ctrl+Z** undoes a change. **Up** and **Down**
-move between shots. Split snaps to a nearby mark within a quarter second.
+move between shots. Split lands on a hard cut (Aim) or a faint mark (Crop)
+within a quarter second.
 For an exact split, step a frame first with **Left** or **Right** in Crop,
 or **,** or **.** in Aim.
 

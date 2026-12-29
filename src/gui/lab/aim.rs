@@ -11,7 +11,12 @@ impl AimView {
             Got::Error("Synthetic lens offline".into())
         } else {
             match ask {
-                Ask::Eye { clip, t } => Got::Eye(lab::eye(&clip.cfg.layout, *t)),
+                Ask::Near { clip, t, fps } => Got::Near(if lab::has("hard-cut") {
+                    vec![clip.cfg.frame_time(t + 133., *fps)]
+                } else {
+                    Vec::new()
+                }),
+                Ask::Eye { clip, t, .. } => Got::Eye(lab::eye(&clip.cfg.layout, *t)),
                 Ask::Burst { clip, t, n } => Got::Burst(
                     (0..*n)
                         .map(|i| lab::eye(&clip.cfg.layout, t + i as f64 * 1000. / vr::BURST_FPS))

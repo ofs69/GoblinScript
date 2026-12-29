@@ -74,6 +74,9 @@ impl Engine {
             s.batch = 1;
             s.dur_ms = 12000.;
             s.print = Some(format!("{:016x}", i + 1));
+            if has("vr") && matches!(p, Failed | Stopped | NeedsCrop) {
+                s.cfg = Some(vr::Config { touched: true, ..Default::default() });
+            }
             match p {
                 Failed => {
                     s.failure = Some(errlog::Failure {

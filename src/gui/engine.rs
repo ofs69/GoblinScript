@@ -833,12 +833,16 @@ impl Engine {
         })
     }
 
+    /// Whether a new draft would replace a script somebody worked on.
     pub fn edited(&self, j: &Job) -> bool {
+        let st = j.st.lock().unwrap();
+        if st.phase != Phase::Ready && !st.opts.overwrite { return false; }
+        drop(st);
         !j.script.desk.lock().unwrap().take.edits.is_empty()
             || crate::keep::edited(&script_dst(&self.0.cli, &j.video))
     }
 
-    /// The finished view is edited as a copy. Cancel leaves the sidecar,
+    /// An answered view is edited as a copy. Cancel leaves the sidecar,
     /// queue, draft and previous render untouched.
     pub fn view_of(&self, j: &Job) -> Option<vr::Clip> {
         let st = j.st.lock().unwrap();
@@ -863,6 +867,10 @@ impl Engine {
     pub fn manual_crop(&self, j: &Job) -> bool {
         let st = j.st.lock().unwrap();
         if !st.opts.autocrop { return false; }
+        match &st.drawn {
+            Some(ParkedCrop::Current { manual: true, .. } | ParkedCrop::Legacy(_)) => return true,
+            _ => {}
+        }
         let (Some(print), Some(c)) = (&st.print, &st.cfg) else { return false };
         let dir = self.0.root.join(format!("{print}-{}", c.key(self.fps())));
         autocrop::read_drafted(&dir).is_some_and(|(p, _)| p.manual)
@@ -881,8 +889,9 @@ impl Engine {
 
     pub fn reaim(&self, j: &Job, clip: &vr::Clip) -> Result<bool> {
         let fps = self.fps();
+        let phase = j.phase();
         let changed = j.st.lock().unwrap().cfg.as_ref().is_none_or(|old| old.key(fps) != clip.cfg.key(fps));
-        if changed {
+        if changed && phase == Phase::Ready {
             let b = self.bundle().ok_or_else(|| anyhow::anyhow!("the model is still loading"))?;
             self.protect(j, &b)?;
         }
@@ -894,9 +903,20 @@ impl Engine {
             st.settled = false;
             st.drawn = None;
             st.crop = None;
+            if st.phase == Phase::NeedsCrop {
+                // the crop on offer is of a view that is gone
+                st.dur_ms = spanned(&clip.cfg, clip.dur_ms);
+                st.done = 0.0;
+                st.phase = Phase::Waiting;
+                self.end_rest();
+            }
         }
         drop(st);
-        if changed { self.redraft(j); } else { self.touch(); }
+        match phase {
+            Phase::Ready if changed => self.redraft(j),
+            Phase::Failed | Phase::Stopped => self.retry(j.id, false),
+            _ => self.touch(),
+        }
         Ok(changed)
     }
 

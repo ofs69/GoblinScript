@@ -172,8 +172,9 @@ crop("edit-shots", "click:play", "click:scrub:.25 crop.frame=90", "click:split c
 crop("restore-cut", "click:1", "key:delete crop.rects#2", "click:later place=board", "click:1", "click:do place=crop crop.rects#2",
      "click:scrub:.34", "key:c crop.shot=1 crop.frame=120 crop.x=0.2 crop.rects#3", "key:c crop.rects#3",
      "click:auto crop.x=0.1", "click:join crop.rects#2", "click:autoall crop.rects#3 crop.rects.1.1.0=0.1")
-crop("exact", "click:play", "click:scrub:.34", "key:c crop.frame=120 crop.rects#3",
-     "key:right", "key:c crop.frame=121 crop.rects#4")
+crop("exact", "click:play", "click:scrub:.34", "key:c crop.frame=122 crop.rects#4",
+     "key:right", "key:c crop.frame=123 crop.rects#5")
+crop("faint-exact", "click:play", "click:1", "key:delete crop.rects#2", "click:scrub:.34", "key:left", "key:c crop.frame=121 crop.rects#3")
 crop("locked", "click:1", "key:delete crop.rects#3", "click:join crop.rects#3", fixture="crop.locked")
 crop("many-shots", "click:play", "click:scrub:.91 crop.shot>300 crop.rects#360",
      "key:delete crop.rects#359", "key:ctrl-z crop.rects#360", fixture="crop.hundreds")
@@ -186,6 +187,10 @@ aim("edit-shots", "click:in", "key:right", "key:c aim.shots=2", "key:d aim.yaw=2
     "key:delete aim.shots=1 aim.yaw=0 aim.hfov=90", "click:undo aim.shots=2 aim.yaw=2", rows=ALL)
 aim("exact", "click:scrub:.25", "click:split aim.shots=2", "key:. aim.t>3000", "key:c aim.shots=3",
     "key:, aim.t=3000", "key:delete aim.shots=2", "key:ctrl-z aim.shots=3")
+aim("near-split", "click:scrub:.25", "key:c aim.shots=2 aim.t=3000", "click:scrub:.26", "key:c aim.shots=3 aim.t>3100")
+aim("hard-cut", "click:scrub:.25", "key:c aim.shots=2 aim.t>3100", "key:d aim.yaw=2", "key:up aim.yaw=0",
+    "key:down aim.t>3100", "key:ctrl-z", "key:ctrl-z aim.shots=1", "click:scrub:.25", "key:.", "key:c aim.shots=2 aim.t<3040",
+    fixture="aim.hard-cut")
 aim("hidden", "click:scrub:.25", "key:c aim.shots=2", "key:right", "key:i", "click:scrub:.1",
     "key:c aim.shots=2", "click:clear", "key:down aim.t=3000", "click:join aim.shots=1")
 aim("later-shots", "key:c", "key:a", "click:later place=board", "click:do place=aim aim.shots=2 aim.config.pending=true",

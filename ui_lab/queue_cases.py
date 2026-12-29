@@ -115,3 +115,11 @@ board("reaim-marker", "click:reaim", "key:c", "click:done place=board queue.phas
 
 board("reaim-edited", "click:reaim place=aim aim.backup=true aim.fresh=true",
       "key:d", "click:later place=board queue.phases.0=Ready", fixture="ready.vr.edited", rows=STRESS)
+for at, phase in [(1, "Failed"), (5, "Stopped")]:
+    board("reaim-" + phase.lower(), f"click:{at} board.at={at-1}", "click:reaim place=aim aim.again=true", "key:d",
+          f"click:later place=board queue.phases.{at-1}={phase}", "click:reaim aim.yaw=0", "key:d",
+          f"click:done place=board queue.phases.{at-1}=Checking", fixture="batch.vr")
+board("reaim-crop", "click:7 board.at=6", "click:reaim place=aim aim.again=true", "key:d",
+      "click:later place=board queue.phases.6=NeedsCrop", "click:reaim aim.yaw=0", "key:c",
+      "click:done place=board queue.phases.6=NeedsCrop", "click:reaim", "key:d",
+      "click:done place=board queue.phases.6=Waiting", fixture="batch.vr", rows=STRESS)

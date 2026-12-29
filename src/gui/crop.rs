@@ -398,7 +398,10 @@ impl Screen for Crop {
             ("split", Some(p)) => {
                 let frame = p.frame() as usize;
                 if frame != self.ed.segs[shot].0 {
-                    let marks = self.ed.segs.iter().map(|s| s.0).chain(self.ed.faint());
+                    // detected cuts are boundaries already: only a dropped one
+                    // inside this shot can be what was meant
+                    let end = self.ed.segs.get(shot + 1).map_or(usize::MAX, |s| s.0);
+                    let marks = self.ed.faint().filter(|&f| f > self.ed.segs[shot].0 && f < end);
                     let to = crate::boundaries::snap(frame, marks, self.ask.fps, self.stepped);
                     self.ed.split(to);
                     self.pause_at(to);

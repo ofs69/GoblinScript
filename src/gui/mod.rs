@@ -844,7 +844,7 @@ impl Root {
         }
         self.place = to;
         self.engine.looking_at(match to {
-            Place::Crop(id) => Some(id),
+            Place::Crop(id) | Place::Aim(id) => Some(id),
             _ => None,
         });
         (self.help, self.menu, self.files) = (false, false, None);
@@ -911,6 +911,8 @@ impl Root {
     fn open_aim(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(j) = self.engine.job(id) else { return };
         let finished = j.phase() == Phase::Ready;
+        // Any other answer is changed as a copy, which Cancel throws away.
+        let again = j.phase() != Phase::NeedsAim;
         // A pending save recalled from the queue needs the original tracks.
         // Ordinary re-aims, including marker-only changes, can open immediately.
         if finished && j.script.desk.lock().unwrap().pending
@@ -920,7 +922,7 @@ impl Root {
             self.opening = Some((id, Place::Aim(id)));
             return cx.notify();
         }
-        let clip = if finished {
+        let clip = if again {
             self.engine.view_of(&j)
         } else {
             j.st.lock().unwrap().aim.clone()
@@ -928,7 +930,7 @@ impl Root {
         let Some(clip) = clip else { return };
         let v = cx.new(|cx| aim::AimView::new(vec![clip], self.engine.fps(), window, cx));
         v.update(cx, |v, _| {
-            if finished {
+            if again {
                 v.again = Some(v.clips[0].cfg.clone());
                 v.fresh = self.engine.manual_crop(&j);
                 v.backup = self.engine.edited(&j);
@@ -936,9 +938,9 @@ impl Root {
         });
         cx.subscribe_in(&v, window, move |r: &mut Root, v, e: &aim::Aimed, window, cx| match e {
             aim::Aimed::One(c) => {
-                if !finished { r.engine.aimed(id, (**c).clone()); }
+                if !again { r.engine.aimed(id, (**c).clone()); }
             }
-            other if finished => {
+            other if again => {
                 if matches!(other, aim::Aimed::All) {
                     match r.engine.reaim(&j, &v.read(cx).clips[0]) {
                         Ok(true) => r.close_old_bench(id, window, cx),
