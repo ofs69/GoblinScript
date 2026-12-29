@@ -82,6 +82,29 @@ den("tray.large", "key:p", "key:a den.held=2049", "wheel:tray-box:.5:.6:-640 den
 den("tray.reopen", "key:p settings.tray=true", "key:ctrl-q closed=true", "reopen den.tray=true", fixture="reopen", rows=("desk",))
 den("folder", "click:0 den.folder=Archive den.rows=0", "click:crumb-2 den.folder=Shelf den.rows=8",
     "click:crumb-1 den.folder=Demo", "click:0 den.folder=Shelf", fixture="folders")
+den("folder.check", "click:pick-3 den.picked=1", "click:pick-0 den.folder=Shelf den.at=0 den.picked=7 den.old=3",
+    "click:pick-1 den.picked=13 den.old=6", "click:tray den.held=16", "click:pick-0 den.picked=7 den.held=9",
+    "key:ctrl-z den.picked=13", "click:start queue.n=7 den.picked=0", fixture="folders.shelves.siblings", rows=ALL,
+    why="Pick two sibling folders and a file, undo a folder removal, and keep existing scripts protected.")
+den("folder.partial", "key:space den.at=1 den.picked=6 den.folder=Shelf", "click:0 den.folder=Archive",
+    "click:pick-0 den.picked=5", "key:left den.folder=Shelf den.at=0", "click:pick-0 den.picked=6",
+    "key:enter den.folder=Archive", "key:b den.vr=1", "key:left", "click:pick-0 den.picked=0 den.vr=0",
+    "key:ctrl-z den.picked=6 den.vr=1", fixture="folders.shelves", rows=ALL,
+    why="A partial folder selects the remaining videos. Clearing and undo also carry the VR marks.")
+den("folder.direct", "click:pick-0 den.picked=6", "key:left den.folder=Demo", "click:pick-0 den.picked=12",
+    "click:pick-0 den.picked=6", "key:right den.folder=Shelf", "click:every den.picked=12",
+    "click:every den.picked=6", "click:pick-0 den.picked=0", fixture="folders.shelves",
+    why="Parent and nested folder picks are independent. The header only selects visible videos.")
+den("folder.empty", "click:pick-2 den.picked=1", "click:pick-0 den.said^ den.picked=1 den.folder=Shelf",
+    "click:pick-1 den.said@Synthetic den.picked=1 den.folder=Shelf den.error=null", fixture="folders")
+den("folder.wait", "click:pick-3", "click:pick-0 den.picking=1", "key:s queue.n=0 place=den",
+    "click:pick-1 den.picking=1 den.picked=7", "click:1 den.folder=Clips",
+    "wait:4100 den.picking=0 den.picked=13 den.folder=Clips", fixture="folders.shelves.siblings.slowpick")
+den("folder.filter", "key:ctrl-f", "text:Arch den.rows=1", "click:pick-0 den.picked=6 den.rows=1 den.folder=Shelf",
+    "click:tray", "click:drop-1 den.picked=5 den.said=null", "click:pick-0 den.picked=6",
+    "click:0 den.folder=Archive den.rows=6", fixture="folders.shelves")
+den("folder.cancel", "click:pick-0 den.picking=1", "click:pick-0 den.picking=0", "click:pick-0 den.picking=1",
+    "key:escape den.picking=0", "wait:4100 den.picked=0", fixture="folders.shelves.slowpick")
 den("unavailable", "click:1 den.error^ den.rows=0", "key:left den.folder=Shelf den.rows=8 den.error=null", fixture="folders")
 den("drives", "click:drives den.folder=null den.rows=1", "click:0 den.folder=Demo", "click:0 den.folder=Shelf",
     "click:crumb-2 den.folder=Shelf", rows=("desk",))

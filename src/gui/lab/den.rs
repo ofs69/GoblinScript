@@ -10,6 +10,7 @@ impl Den {
         }
         self.finished(cx);
         self.arrive(Duration::ZERO, cx);
+        self.finish_picks(cx);
         self.pump(cx);
         self.settle(cx);
     }
@@ -25,18 +26,22 @@ impl Den {
             path,
             scripted,
         };
+        let slow = has("slow") || has("slowpick") && dir.as_ref().is_some_and(|d| d.ends_with("Archive"));
         let answer = match dir {
             None => Ok((vec![row(PathBuf::from("Demo"), false)], vec![])),
             Some(d) if d == Path::new("Demo") => Ok((vec![row(lab::library(), false)], vec![])),
             Some(d) if d.ends_with("Unavailable") => {
                 Err(std::io::Error::other("Synthetic resource unavailable"))
             }
-            Some(d) if !has("empty") && (d == lab::library() || has("shelves") && d.ends_with("Archive")) => {
+            Some(d) if !has("empty") && (d == lab::library() || has("shelves") && d.ends_with("Archive")
+                || has("siblings") && d.ends_with("Clips")) => {
                 let mut folders = vec![];
                 if has("folders") && d == lab::library() {
-                    for name in ["Archive", "Unavailable"] {
-                        folders.push(row(d.join(name), false))
+                    folders.push(row(d.join("Archive"), false));
+                    if has("siblings") {
+                        folders.push(row(d.join("Clips"), false));
                     }
+                    folders.push(row(d.join("Unavailable"), false));
                 }
                 let videos = (0..if has("large") { 2048 } else { 6 })
                     .map(|i| {
@@ -71,8 +76,7 @@ impl Den {
             }
             _ => Ok((vec![], vec![])),
         };
-        PENDING_LIST.replace(None);
-        if has("slow") && lab::ms() < 4000 {
+        if slow && lab::ms() < 4000 {
             PENDING_LIST.replace(Some((tx, answer)));
         } else {
             let _ = tx.send(answer);
@@ -81,6 +85,7 @@ impl Den {
     pub(super) fn lab_state(&self, w: &Window, cx: &gpui::App) -> serde_json::Value {
         serde_json::json!({
             "at":self.at,"rows":self.rows.len(),"picked":self.picked.len(),"tray":self.tray,"held":self.held.1.len(),"gone":self.gone.is_some(),"tray_at":self.tray_at,"tray_focus":self.tray_focus.is_focused(w),
+            "picking":self.picking.len(),
             "old":self.counted.as_ref().map(|c|c.1.old),"queued":self.counted.as_ref().map(|c|c.1.queued),"turns":self.turns,
             "folder":self.cur.as_ref().and_then(|p|p.file_name()).map(|n|n.to_string_lossy()),
             "filter":self.filter.read(cx).lab_state(w),"link":self.link.read(cx).lab_state(w),

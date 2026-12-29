@@ -105,9 +105,14 @@ each video, and deletes what you do not want to keep; there you can also have
 some of them kept after a video has left the queue. **Free up space** in the
 queue deletes those of one video and keeps its script.
 
-In **Videos**, right-click a video or a folder to open it in Explorer or copy
-its path, and a video also to play it in your own player. You can pick videos
-in several folders: **Picked** lists them all.
+In **Videos**, tick a folder or press **Space** on it to pick all videos
+directly inside it. Subfolders are skipped. Click the folder icon or name
+or press **Enter** to open it. A dash in the box means some of its videos
+are picked. Tick it to pick the rest, or clear a checked box to unpick that
+folder's videos. **Picked** lists your choices across folders.
+
+Right-click a video or a folder to open it in Explorer or copy its path,
+and a video also to play it in your own player.
 
 Everything works with the mouse, and **F1** lists the keys. `goblinscript
 --help` lists every option of the command line, which needs no display.

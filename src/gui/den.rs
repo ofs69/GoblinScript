@@ -1,6 +1,7 @@
 //! The den: where the videos are. Walk the folders, pick, start.
 
 use super::Measured;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -67,6 +68,10 @@ pub struct Den {
     ill: Option<String>,
     /// What was brought in from elsewhere, and is being looked through.
     brought: Vec<mpsc::Receiver<Vec<(PathBuf, bool)>>>,
+    /// Folder checkboxes read independently of the folder being browsed.
+    picking: HashMap<PathBuf, Listing>,
+    /// Only folders we have opened or picked. Listing a parent never probes its children.
+    folder_sizes: HashMap<PathBuf, usize>,
     picked: Picks,
     /// The list of them is out, beside that of the folder.
     tray: bool,
@@ -140,9 +145,11 @@ enum On {
 /// is there at once and nothing flickers.
 const QUICK: Duration = Duration::from_millis(60);
 
+type Listing = mpsc::Receiver<std::io::Result<Listed>>;
+
 /// A folder on its way.
 struct Coming {
-    rx: mpsc::Receiver<std::io::Result<Listed>>,
+    rx: Listing,
     /// The row to stand on when it is here.
     land: Option<PathBuf>,
     since: Instant,
@@ -154,6 +161,21 @@ struct Coming {
 struct Picks {
     all: BTreeMap<PathBuf, bool>,
     turns: u64,
+    counts: OnceCell<HashMap<PathBuf, usize>>,
+}
+
+impl Picks {
+    /// Group once per change, even when many folder rows are visible.
+    fn in_folder(&self, dir: &Path) -> usize {
+        let counts = self.counts.get_or_init(|| {
+            let mut counts = HashMap::new();
+            for parent in self.all.keys().filter_map(|p| p.parent()) {
+                *counts.entry(parent.to_path_buf()).or_default() += 1;
+            }
+            counts
+        });
+        counts.get(dir).copied().unwrap_or(0)
+    }
 }
 
 /// Picks that were dropped together, which of them were marked as VR, and when.
@@ -212,6 +234,7 @@ impl std::ops::Deref for Picks {
 impl std::ops::DerefMut for Picks {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.turns += 1;
+        self.counts.take();
         &mut self.all
     }
 }
@@ -322,6 +345,8 @@ impl Den {
             coming: None,
             ill: None,
             brought: Vec::new(),
+            picking: HashMap::new(),
+            folder_sizes: HashMap::new(),
             picked: Picks::default(),
             tray: set.tray,
             held: (0, Vec::new()),
@@ -383,6 +408,7 @@ impl Den {
                         cx.notify();
                     }
                     d.arrive(Duration::ZERO, cx);
+                    d.finish_picks(cx);
                     d.take_up(Duration::ZERO, cx);
                     d.pump(cx);
                     d.settle(cx);
@@ -422,15 +448,19 @@ impl Den {
         }
     }
 
-    fn read(&mut self, land: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn listing(&mut self, dir: Option<PathBuf>) -> Listing {
         let (tx, rx) = mpsc::channel();
-        let dir = self.cur.clone();
         #[cfg(feature = "ui-lab")]
         self.lab_listing(tx, dir);
         #[cfg(not(feature = "ui-lab"))]
         std::thread::spawn(move || {
             let _ = tx.send(folder::list_folder(dir.as_deref()));
         });
+        rx
+    }
+
+    fn read(&mut self, land: Option<PathBuf>, cx: &mut Context<Self>) {
+        let rx = self.listing(self.cur.clone());
         self.coming = Some(Coming { rx, land, since: Instant::now() });
         self.arrive(QUICK, cx);
     }
@@ -446,6 +476,11 @@ impl Den {
         let land = self.coming.take().and_then(|c| c.land);
         self.ill = got.as_ref().err().map(|e| e.to_string());
         (self.folders, self.videos) = got.unwrap_or_default();
+        if self.ill.is_none() {
+            if let Some(dir) = &self.cur {
+                self.folder_sizes.insert(dir.clone(), self.videos.len());
+            }
+        }
         for v in &self.videos {
             // one may have been written since it was picked
             if let Some(s) = self.picked.get_mut(&v.path) {
@@ -686,6 +721,12 @@ impl Den {
     /// Drop all picks, or those of one folder. It takes one key, and they may
     /// come from all over the place, so they can be had back.
     fn unpick(&mut self, of: Option<&Path>) {
+        // A slow read must not restore picks after Clear or a tray removal.
+        if let Some(dir) = of {
+            self.picking.remove(dir);
+        } else {
+            self.picking.clear();
+        }
         let gone: BTreeMap<PathBuf, bool> = match of {
             Some(dir) => self.picked.iter().filter(|p| p.0.parent() == Some(dir)).map(|p| (p.0.clone(), *p.1)).collect(),
             None => self.picked.all.clone(),
@@ -719,6 +760,7 @@ impl Den {
         if matches!(h.what, Of::Folder(_)) {
             self.unpick(Some(&path));
         } else {
+            self.said = None;
             self.picked.remove(&path);
             self.vr.remove(&path);
         }
@@ -760,8 +802,22 @@ impl Den {
         }
     }
 
-    fn toggle(&mut self, i: usize) {
+    fn toggle(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.is_folder(i) {
+            let Some(dir) = self.row(i).map(|r| r.path.clone()) else { return };
+            if self.picking.remove(&dir).is_some() {
+                cx.notify();
+                return;
+            }
+            let n = self.picked.in_folder(&dir);
+            if n > 0 && self.folder_sizes.get(&dir) == Some(&n) {
+                self.unpick(Some(&dir));
+            } else {
+                self.said = None;
+                let rx = self.listing(Some(dir.clone()));
+                self.picking.insert(dir, rx);
+                self.finish_picks(cx);
+            }
             return;
         }
         if let Some((p, s)) = self.row(i).map(|r| (r.path.clone(), r.scripted)) {
@@ -771,6 +827,34 @@ impl Den {
                 self.vr.remove(&p);
             }
         }
+    }
+
+    /// Only the direct videos of each checked folder join the picks. A reply
+    /// never moves the cursor or changes the folder currently on screen.
+    fn finish_picks(&mut self, cx: &mut Context<Self>) {
+        self.picking.retain(|dir, rx| {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(e) => Err(std::io::Error::other(e)),
+            };
+            cx.notify();
+            self.said = Some(match result {
+                Err(e) => (t!("den.unreadable", e = e).into(), true),
+                Ok((_, videos)) => {
+                    let n = videos.len();
+                    self.folder_sizes.insert(dir.clone(), n);
+                    if n == 0 {
+                        (t!("den.novideos").into(), true)
+                    } else {
+                        self.kinds_left.lock().unwrap().extend(videos.iter().filter(|v| v.scripted).map(|v| v.path.clone()));
+                        self.picked.extend(videos.into_iter().map(|v| (v.path, v.scripted)));
+                        (t!("den.folder.picked", name = called(dir), n = n).into(), false)
+                    }
+                }
+            });
+            false
+        });
     }
 
     /// Videos from somewhere else: dropped on the window, or chosen in the
@@ -975,6 +1059,9 @@ impl Den {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
+        if !self.picking.is_empty() {
+            return;
+        }
         let given = self.given();
         let drafted = |h: &Held| (h.what == Of::Video(false) || self.overwrite && h.what == Of::Video(true)) && !given.contains_key(&h.path);
         let videos: Vec<PathBuf> = by_folder(&self.picked).into_iter().filter(drafted).map(|h| h.path).collect();
@@ -1115,10 +1202,10 @@ impl Screen for Den {
                 let to = self.row(self.at).map(|r| r.path.clone());
                 self.enter(to, cx);
             }
-            "open" => self.toggle(self.at),
+            "open" => self.toggle(self.at, cx),
             "back" => self.up(cx),
             "select" => {
-                self.toggle(self.at);
+                self.toggle(self.at, cx);
                 self.go(self.at + 1, false);
             }
             "all" => {
@@ -1305,35 +1392,46 @@ impl Render for Den {
                         let r = d.row(i)?;
                         let folder = d.is_folder(i);
                         let name = called(&r.path);
-                        let on = d.picked.contains_key(&r.path);
+                        let count = if folder { d.picked.in_folder(&r.path) } else { 0 };
+                        let on = if folder { count > 0 } else { d.picked.contains_key(&r.path) };
+                        let total = folder.then(|| d.folder_sizes.get(&r.path).copied()).flatten();
+                        let partial = folder && on && total != Some(count);
+                        let tick = if partial { sk.tick_mark(Some(Mark::Less)) } else { sk.tick(on) };
+                        // The whole first column picks. The icon and name still open a folder.
+                        let pick = div().measured(("pick", i)).w(px(COL)).h_full().flex_none().flex().items_center().justify_center()
+                            .child(tick)
+                            .when(folder, |s| s.tooltip(super::tip(t!("den.tip.folder"))))
+                            .on_click(cx.listener(move |d, e: &gpui::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&d.focus, cx);
+                                if e.modifiers().shift && !folder {
+                                    d.run_to(i);
+                                } else {
+                                    d.go(i, false);
+                                    d.toggle(i, cx);
+                                }
+                                cx.notify();
+                            }));
                         let mut row = div().measured(i).flex().items_center().pr(px(PAD)).h(px(ROW)).w_full().cursor_pointer()
                             .when(i != d.at, |s| s.hover(|s| s.bg(sk.panel)))
-                            .when(i == d.at, |s| sk.here(s));
+                            .when(i == d.at, |s| sk.here(s))
+                            .child(pick);
+                        let name = sk.text(name).flex_1().min_w_0().overflow_hidden().text_ellipsis().when(on, |t| t.text_color(sk.hi_bright));
                         if folder {
-                            row = row
-                                .child(div().w(px(COL)).flex_none().flex().justify_center().child(super::skin::mark(super::skin::Mark::Right, sk.hi)))
-                                .child(sk.text(name).flex_1().min_w_0().overflow_hidden().text_ellipsis());
+                            row = row.child(sk.icon(Icon::Folder).text_color(sk.hi).mr(px(GAP))).child(name);
+                            if d.picking.contains_key(&r.path) {
+                                row = row.child(sk.label(t!("den.folder.reading")));
+                            } else if on {
+                                let picked = match total {
+                                    Some(n) if n > count => t!("den.folder.partial", n = count, total = n),
+                                    _ => t!("den.took", n = count),
+                                };
+                                row = row.child(sk.label(picked).text_color(sk.hi_bright));
+                            }
                         } else {
                             let p = probes.get(&r.path);
                             let mark = d.vr.contains(&r.path);
-                            row = row
-                                .child(
-                                    // the whole height of the row, so nobody has to aim
-                                    div().measured(("pick", i)).w(px(COL)).h_full().flex_none().flex().items_center().justify_center()
-                                        .child(sk.tick(on))
-                                        .on_click(cx.listener(move |d, e: &gpui::ClickEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            window.focus(&d.focus, cx);
-                                            if e.modifiers().shift {
-                                                d.run_to(i);
-                                            } else {
-                                                d.go(i, false);
-                                                d.toggle(i);
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(sk.text(name).flex_1().min_w_0().overflow_hidden().text_ellipsis().when(on, |t| t.text_color(sk.hi_bright)));
+                            row = row.child(name);
                             let vr = if mark { Some(sk.warn) } else { p.is_some_and(|p| p.vr).then_some(sk.ink_soft) };
                             let state = match given.get(&r.path) {
                                 Some(p) => Some(going(*p, &sk)),
@@ -1372,7 +1470,7 @@ impl Render for Den {
                             } else {
                                 d.go(i, false);
                                 if e.click_count() == 2 || e.modifiers().secondary(cx) {
-                                    d.toggle(i);
+                                    d.toggle(i, cx);
                                 }
                             }
                             cx.notify();
@@ -1485,6 +1583,7 @@ impl Render for Den {
         let old = tally.old;
         let n_picked = self.picked.len() - tally.queued - if self.overwrite { 0 } else { old };
         let go = match n_picked {
+            _ if !self.picking.is_empty() => t!("den.folder.reading").to_string(),
             0 if tally.queued > 0 => t!("den.start.nothing").to_string(),
             0 if old > 0 => t!("den.start.scripted").to_string(),
             0 => t!("den.start.none").to_string(),
@@ -1547,7 +1646,7 @@ impl Render for Den {
             .child(options)
             .children(short)
             .child(
-                sk.main("start", (Icon::Play, go), if n_picked == 0 { Tone::Off } else { Tone::Go }).flex_none()
+                sk.main("start", (Icon::Play, go), if n_picked == 0 || !self.picking.is_empty() { Tone::Off } else { Tone::Go }).flex_none()
                     .tooltip(hint::<Self>("start", t!("cmd.start")))
                     .children(takes.map(|t| sk.label(super::about(t)).text_color(sk.shade)))
                     .on_click(act(cx, "start")),

@@ -655,13 +655,18 @@ impl Skin {
 
     /// The box in front of what is on or off, and in front of what is picked.
     pub fn tick(&self, on: bool) -> Div {
+        self.tick_mark(on.then_some(Mark::Tick))
+    }
+
+    pub fn tick_mark(&self, glyph: Option<Mark>) -> Div {
+        let on = glyph.is_some();
         div().flex_none().w(px(16.0)).h(px(16.0)).flex().items_center().justify_center()
             .border_1()
             .rounded(px(ROUND))
             .border_color(if on { self.hi } else { self.ink_soft })
             .bg(if on { sheen(self.hi, SHEEN.0, SHEEN.1) } else { self.shade.into() })
             .shadow(if on { vec![glow(self.hi, 6.0)] } else { sunk() })
-            .children(on.then(|| mark(Mark::Tick, self.shade)))
+            .children(glyph.map(|m| mark(m, self.shade)))
     }
 
     /// A switch, by its name.
