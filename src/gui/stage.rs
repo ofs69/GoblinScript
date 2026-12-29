@@ -1800,6 +1800,13 @@ pub fn alone(yes: bool) {
     });
 }
 
+/// The camera and the pieces of the title can outlast the list fade.
+pub(super) fn opening() -> bool {
+    SET.with_borrow(|s| {
+        s.animated && s.place.is_some_and(|p| !p.still) && (s.name.is_some() || s.open > 0.0 || s.moved.is_some())
+    })
+}
+
 /// How much of a screen's height its list has, however long it is: the rest is
 /// the scene's, and neither moves when the other changes.
 pub const LIST: f32 = 0.6;

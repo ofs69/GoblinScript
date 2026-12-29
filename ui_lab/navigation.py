@@ -10,13 +10,13 @@ def boot(name, fixture, *sequence, **kw):
     root(name, fixture, *sequence, screen="startup", **kw)
 
 
-boot("first", "small", "hover:cover den.rows=6 queue.n=0", start="den.focus=true root.splash=false", rows=ALL)
+boot("first", "small", "hover:cover den.rows=6 queue.n=0", start="den.focus=true root.splash=false root.probe_waiting=false", rows=ALL)
 case("startup.watch", "small", "hover:scene:.1:.8 gaze~", "hover:scene:.9:.8 gaze~", "wait:200 place=den",
      rows=MOTION)
-boot("args", "launch.splash", "key:s queue.n=1 queue.phases.0=Checking", start="root.splash=false den.picked=1", rows=MOTION)
+boot("args", "launch.splash", "key:s queue.n=1 queue.phases.0=Checking", start="root.splash=false root.probe_waiting=false den.picked=1", rows=MOTION)
 boot("restore", "restore.splash", "click:hold queue.held=false", "worker:checked queue.phases.0=Waiting",
      "worker:begin queue.phases.0=Working", "worker:complete queue.phases.0=Ready",
-     start="root.splash=false queue.held=true queue.phases.0=Checking queue.phases.1=Checking queue.phases.2=Failed queue.phases.3=Ready",
+     start="root.splash=false root.probe_waiting=false queue.held=true queue.phases.0=Checking queue.phases.1=Checking queue.phases.2=Failed queue.phases.3=Ready",
      why="Restored interrupted items wait for explicit resume. Keep failures and completed drafts.")
 boot("restore-preferences", "reopen", "resize:1280x720 width=1280 height=720", "key:h cover=true", "click:menu",
      "click:lang-1 lang=zh-CN", "click:zoom-2 want=1.25", "click:audio-2 audio=Silent", "key:escape",
@@ -36,11 +36,11 @@ boot("loading", "waking", "worker:awake queue.up=true den.rows=6", start="queue.
 boot("folder", "slow", "wait:3050 den.busy=true den.rows=0", "wait:951 den.busy=false den.rows=6", start="den.busy=true")
 boot("retry", "sick", "click:rouse queue.sick=false queue.up=false", "worker:awake queue.up=true", start="queue.sick=true")
 boot("splash", "splash", "wait:350 root.splash=true", "wait:950 root.splash=true", "wait:805 root.landing=true root.splash=false",
-     "wait:175 root.landing=true", "wait:176 root.landing=false place=den", start="root.splash=true", rows=MOTION)
-boot("skip", "splash", "click:splash root.splash=false root.landing=true", "wait:351 root.landing=false", rows=MOTION)
-boot("type", "splash", "key:f3 root.splash=false place=board", "wait:360 root.landing=false", rows=MOTION)
-boot("reduced", "splash.covered", "key:h cover=false persisted=false", start="motion=false root.splash=false cover=true")
-boot("bad-engine", "sick.splash", "click:rouse root.splash=false queue.sick=false", rows=MOTION)
+     "wait:175 root.landing=true", "wait:176 root.landing=false root.probe_waiting=true place=den", start="root.splash=true root.probe_waiting=true", rows=MOTION)
+boot("skip", "splash", "click:splash root.splash=false root.landing=true root.probe_waiting=false", "wait:351 root.landing=false", rows=MOTION)
+boot("type", "splash", "key:f3 root.splash=false root.probe_waiting=false place=board", "wait:360 root.landing=false", rows=MOTION)
+boot("reduced", "splash.covered", "key:h cover=false persisted=false", start="motion=false root.splash=false root.probe_waiting=false cover=true")
+boot("bad-engine", "sick.splash", "click:rouse root.splash=false root.probe_waiting=false queue.sick=false", rows=MOTION)
 root("tabs", "ready", "click:den place=den", "click:board place=board", "click:bench place=bench",
      "click:den place=den", "key:ctrl-tab place=board", "key:ctrl-tab place=bench", "key:ctrl-tab place=den")
 root("no-drafts", "small", "click:bench place=den root.toast^", "wait:5900 root.toast^", "wait:101 root.toast=null")
@@ -255,11 +255,14 @@ def sampled(cases):
         return case
 
     def splash(t):
-        return [["root.splash", "=", t <= 2100], ["root.landing", "=", 2105 <= t <= 2455],
-                ["place", "=", "den"]]
+        checks = [["root.splash", "=", t <= 2100], ["root.landing", "=", 2105 <= t <= 2455],
+                  ["place", "=", "den"]]
+        if t <= 3300 or t >= 3700:
+            checks.append(["root.probe_waiting", "=", t <= 3300])
+        return checks
 
     window("startup.splash", [140, 350, 600, 740, 900, 1100, 1300, 1550, 1900, 2100, 2105,
-                            2180, 2280, 2456, 2750, 3050, 3300], splash)
+                            2180, 2280, 2456, 2750, 3050, 3300, 3700], splash)
     window("startup.bad-engine", [175, 351, 1200],
            lambda t: [["root.landing", "=", t <= 350], ["queue.sick", "=", False]], 2)
     ride = [250, 500, 700, 950, 1200, 1900, 3100, 3900, 4900, 6100, 6900, 7000, 7200, 7300]

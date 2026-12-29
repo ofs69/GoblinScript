@@ -586,6 +586,8 @@ struct Root {
     /// The splash: since when it is up, and whether it plays yet, which it does
     /// from the first moment somebody has the window in front.
     splash: Option<(Instant, bool)>,
+    /// Releases the CUDA probe when the opening animation is done or skipped.
+    probe: Option<mpsc::Sender<()>>,
     /// There is to be music when it is over: it has a fanfare of its own.
     record: bool,
     /// Since when the lists are on their way up after it.
@@ -649,14 +651,14 @@ fn window_preferences(cli: &Cli, params: Params) -> (Settings, Params, bool) {
 pub fn run(cli: Cli, cache_root: PathBuf, params: Params) -> Result<()> {
     let (set, params, music) = window_preferences(&cli, params);
     let dropped = cli.videos.clone();
-    let engine = Engine::start(cli.clone(), cache_root, params, set.favorite_model.clone());
+    let (engine, probe) = Engine::start(cli.clone(), cache_root, params, set.favorite_model.clone());
     let (keep, failed) = (engine.clone(), Arc::new(Mutex::new(None)));
     let note = failed.clone();
     application().with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
         skin::load_faces(cx);
         let b = place(cx);
         let opened = cx.open_window(options("GoblinScript", b), move |window, cx| {
-            cx.new(|cx| Root::new(engine, &cli, dropped, music, window, cx))
+            cx.new(|cx| Root::new(engine, &cli, dropped, music, probe, window, cx))
         });
         cx.spawn(async move |cx| match opened.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -683,7 +685,7 @@ pub fn run(cli: Cli, cache_root: PathBuf, params: Params) -> Result<()> {
 }
 
 impl Root {
-    fn new(engine: Engine, cli: &Cli, dropped: Vec<PathBuf>, music: bool, window: &mut Window, cx: &mut Context<Self>) -> Root {
+    fn new(engine: Engine, cli: &Cli, dropped: Vec<PathBuf>, music: bool, probe: Option<mpsc::Sender<()>>, window: &mut Window, cx: &mut Context<Self>) -> Root {
         let den = cx.new(|cx| den::Den::new(engine.clone(), cli, window, cx));
         let board = cx.new(|cx| board::Board::new(engine.clone(), window, cx));
         cx.subscribe_in(&den, window, |r: &mut Root, _, _: &den::Started, window, cx| {
@@ -757,16 +759,30 @@ impl Root {
             title: String::new(),
             zoom: None,
             splash: splash.then(|| (Instant::now(), false)),
+            probe,
             record: splash && music,
             landing: None,
         };
+        if !splash {
+            r.start_probe();
+        }
         r.go(place, window, cx);
         r
     }
 
-    /// The splash is over, or somebody wants to get to work: the lists come up,
-    /// and the scene goes to its place under them.
+    fn start_probe(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            let _ = probe.send(());
+        }
+    }
+
+    /// Someone wants to get to work, even if the camera is still moving.
     fn land(&mut self, cx: &mut Context<Self>) {
+        self.start_probe();
+        self.end_splash(cx);
+    }
+
+    fn end_splash(&mut self, cx: &mut Context<Self>) {
         if let Some((since, _)) = self.splash.take() {
             stage::alone(false);
             if since.elapsed() < SPLASH {
@@ -990,8 +1006,13 @@ impl Root {
             cx.notify();
         }
         // it makes way for what is more important
-        if self.splash.is_some_and(|(t, on)| t.elapsed() > if on { SPLASH } else { SPLASH * 2 }) || self.engine.sick().is_some() {
+        if self.engine.sick().is_some() || self.splash.is_some_and(|(t, on)| !on && t.elapsed() > SPLASH * 2) {
             self.land(cx);
+        } else if self.splash.is_some_and(|(t, on)| on && t.elapsed() > SPLASH) {
+            self.end_splash(cx);
+        }
+        if self.probe.is_some() && self.splash.is_none() && self.landing.is_none() && !stage::opening() {
+            self.start_probe();
         }
         if self.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_secs(6)) {
             self.toast = None;
@@ -1839,7 +1860,12 @@ impl Render for Root {
                 }
             }))
             // whoever moves the mouse or types is here, and is waited for
-            .capture_any_mouse_down(cx.listener(|r, _, _, _| r.engine.here()))
+            .capture_any_mouse_down(cx.listener(|r, _, _, _| {
+                r.engine.here();
+                if r.splash.is_none() {
+                    r.start_probe();
+                }
+            }))
             .on_mouse_move(cx.listener(|r, _, _, _| r.engine.here()))
             .capture_key_down(cx.listener(|r, _, _, cx| {
                 r.engine.here();

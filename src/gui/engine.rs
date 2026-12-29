@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use super::Instant;
 use std::time::{Duration, SystemTime};
 
@@ -370,7 +370,7 @@ struct Note {
 }
 
 impl Engine {
-    pub fn start(cli: Cli, root: PathBuf, params: style::Params, remembered: Option<String>) -> Engine {
+    pub fn start(cli: Cli, root: PathBuf, params: style::Params, remembered: Option<String>) -> (Engine, Option<mpsc::Sender<()>>) {
         let e = Engine::idle(cli, root, params);
         let set = Settings::load();
         *e.0.pace.lock().unwrap() = set.pace;
@@ -378,13 +378,19 @@ impl Engine {
             *e.0.keep.lock().unwrap() = set.keep;
         }
         e.recall();
+        // Loading the CUDA provider can stall the first few frames. Only a
+        // launch with time for the splash should wait for the window.
+        let defer = cfg!(any(feature = "cuda", not(windows)))
+            && !crate::bundle::force_cpu()
+            && super::splashes(&set, !e.0.cli.videos.is_empty(), !e.jobs().is_empty(), false);
+        let (probe, wait) = defer.then(mpsc::channel).unzip();
         let w = e.clone();
-        std::thread::spawn(move || w.work(remembered));
+        std::thread::spawn(move || w.work(remembered, wait));
         let s = e.clone();
         std::thread::spawn(move || s.scout());
         let c = e.clone();
         std::thread::spawn(move || c.count());
-        e
+        (e, probe)
     }
 
     /// An empty queue, and nobody at work on it.
@@ -1409,19 +1415,27 @@ impl Engine {
 
     // ---- the worker ----
 
-    fn wake(&self, remembered: Option<String>) -> Result<Bundle> {
+    fn wake(&self, remembered: Option<String>, wait: Option<mpsc::Receiver<()>>) -> Result<Option<Bundle>> {
         crate::ffmpeg::have_tools()?;
         let c = &self.0.cli;
         let b = crate::pick_model(crate::load_bundle(c.bundle.as_deref())?, c, remembered.as_deref())?;
         crate::check_cpu_runnable(&b.manifest)?;
+        if let Some(wait) = wait {
+            // A stalled animation must never leave the worker waiting forever.
+            let disconnected = wait.recv_timeout(Duration::from_secs(10)) == Err(mpsc::RecvTimeoutError::Disconnected);
+            if disconnected || self.0.closing.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
         b.probe_gpu()?;
-        Ok(b.with_seed(c.env_seed))
+        Ok(Some(b.with_seed(c.env_seed)))
     }
 
-    fn work(&self, remembered: Option<String>) {
+    fn work(&self, remembered: Option<String>, mut wait: Option<mpsc::Receiver<()>>) {
         let b = loop {
-            match self.wake(remembered.clone()) {
-                Ok(b) => break Arc::new(b),
+            match self.wake(remembered.clone(), wait.take()) {
+                Ok(Some(b)) => break Arc::new(b),
+                Ok(None) => return,
                 Err(e) => {
                     errlog::record_fatal(&e);
                     *self.0.goblin.lock().unwrap() = Goblin::Sick(format!("{e:#}"));

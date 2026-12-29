@@ -128,7 +128,8 @@ impl Target {
         } else {
             vec![]
         };
-        let root = w.replace_root(cx, |w, cx| Root::new(engine, &cli, dropped, music, w, cx));
+        let (probe, _wait) = mpsc::channel();
+        let root = w.replace_root(cx, |w, cx| Root::new(engine, &cli, dropped, music, Some(probe), w, cx));
         root.update(cx, |r, cx| {
             if has("bench") {
                 r.open_bench(1, w, cx)
@@ -224,7 +225,8 @@ impl Target {
                     "files":r.files.is_some(),"expanded":r.files.as_ref().and_then(|f|f.open).map(|k|format!("{k:?}")),
                     "going":r.files.as_ref().is_some_and(|f| f.going),"stuck":r.files.as_ref().map(|f|f.stuck),
                     "confirm":r.files.as_ref().is_some_and(|f|f.sure.is_some()),
-                    "splash":r.splash.is_some(),"landing":r.landing.is_some(),"toast":r.toast.as_ref().map(|t|t.0.to_string())});
+                    "splash":r.splash.is_some(),"landing":r.landing.is_some(),"probe_waiting":r.probe.is_some(),
+                    "toast":r.toast.as_ref().map(|t|t.0.to_string())});
                 v["place"] = json!(match r.place {
                     Place::Den => "den",
                     Place::Board => "board",
