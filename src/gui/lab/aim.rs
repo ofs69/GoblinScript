@@ -12,8 +12,8 @@ impl AimView {
         } else {
             match ask {
                 Ask::Eye { clip, t } => Got::Eye(lab::eye(&clip.cfg.layout, *t)),
-                Ask::Burst { clip, t } => Got::Burst(
-                    (0..vr::BURST_N)
+                Ask::Burst { clip, t, n } => Got::Burst(
+                    (0..*n)
                         .map(|i| lab::eye(&clip.cfg.layout, t + i as f64 * 1000. / vr::BURST_FPS))
                         .collect(),
                 ),
@@ -26,7 +26,7 @@ impl AimView {
         self.pick_up(w, cx)
     }
     pub(super) fn lab_state(&self, w: &Window) -> serde_json::Value {
-        let c = &self.clip().cfg;
+        let c = self.selected();
         // Only range checks need a second set of synthetic frames to compare.
         let film_current = super::lab::has("check-film").then(|| {
             self.film.len() == FILM
@@ -34,8 +34,9 @@ impl AimView {
                     |(i, cell)| matches!(cell, Some(Some(eye)) if eye.px == self.lab_cell(i).px),
                 )
         });
-        serde_json::json!({"idx":self.idx,"t":self.t,"focus":self.focus.is_focused(w),"burst":self.round.is_some(),
-            "proof":self.proving,"eye":self.eye.is_some(),"past":self.past.len(),"config":c,
+        serde_json::json!({"idx":self.idx,"t":self.t,"focus":self.focus.is_focused(w),"burst":self.round.is_some(),"burst_frames":self.burst.len(),
+            "proof":self.proving,"eye":self.eye.is_some(),"past":self.past.len(),"config":self.clip().cfg,"shots":self.clip().cfg.shots.len()+1,"again":self.again.is_some(),
+            "backup":self.backup,"fresh":self.fresh,
             "film_current":film_current,
             "size":self.eye.as_ref().map(|e| [e.w,e.h]),
             "film_sizes":self.film.iter().filter_map(|cell|cell.as_ref()?.as_ref().map(|e|[e.w,e.h])).collect::<Vec<_>>(),

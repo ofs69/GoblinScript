@@ -1,4 +1,4 @@
-//! The optional VR prep step: aim a flat viewport at the action once, and the
+//! The optional VR prep step: aim a flat viewport for each shot, and the
 //! rest of the pipeline never learns the source was VR.
 //!
 //! An equirectangular eye is off-distribution for the frozen encoder -- every
@@ -41,9 +41,23 @@ pub struct Aim {
     pub pitch: f64,
 }
 
-/// The sidecar. Field-for-field the one `vr_project.py` writes, so an aim made
-/// in either tool is readable by the other -- there is one projection and one
-/// way to describe it.
+/// Source times survive trims. View changes are quantized on the
+/// normalized frame grid, just like detector and crop boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    pub aim: Aim,
+    pub roll: f64,
+    pub h_fov: f64,
+    pub v_fov: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shot {
+    pub at_ms: f64,
+    pub view: View,
+}
+
+/// The first shot retains the single-view sidecar fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "version_2")]
@@ -54,9 +68,6 @@ pub struct Config {
     pub projection: String,
     /// Input lens FOV -- fisheye only (190/200/... lenses).
     pub ih_fov: f64,
-    /// Output viewport FOV. FIXED for the whole video: a constant angular
-    /// scale is what keeps motion magnitudes comparable for the fixed-grid
-    /// perception, which a zooming rect would not.
     pub h_fov: f64,
     /// `None` = derived from `h_fov` and the output aspect.
     pub v_fov: Option<f64>,
@@ -74,8 +85,11 @@ pub struct Config {
     /// `[t0, t1]` on the SOURCE clock, or `None` for the whole video.
     #[serde(default)]
     pub range_ms: Option<[f64; 2]>,
-    /// ONE direction for the whole render. Measured equivalent to an
-    /// 11-keyframe human track, which is why there is no keyframe list here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shots: Vec<Shot>,
+    /// Autosaved while editing. Legacy sidecars were already accepted.
+    #[serde(default)]
+    pub pending: bool,
     pub aim: Aim,
     /// A human saved something. An untouched sidecar has never been aimed.
     #[serde(default)]
@@ -113,8 +127,8 @@ impl Default for Config {
             out_w: 1920,
             out_h: 1080,
             range_ms: None,
-            // ONE direction for the whole render; defaults to the bottom half
-            // (yaw 0, pitch tilted down) rather than dead centre.
+            shots: Vec::new(),
+            pending: false,
             aim: Aim { yaw: 0.0, pitch: default_pitch() },
             touched: false,
             skip: false,
@@ -156,6 +170,109 @@ pub fn flat_aspect_warning(w: u32, h: u32) -> Option<String> {
 }
 
 impl Config {
+    pub fn answered(&self) -> bool {
+        self.touched && !self.pending
+    }
+
+    fn view(&self) -> View {
+        View { aim: self.aim, roll: self.roll, h_fov: self.h_fov, v_fov: self.v_fov }
+    }
+
+    fn set_view(&mut self, v: View) {
+        (self.aim, self.roll, self.h_fov, self.v_fov) = (v.aim, v.roll, v.h_fov, v.v_fov);
+    }
+
+    /// The first frame at which a marker is visible, in source time.
+    pub fn frame_time(&self, ms: f64, fps: f64) -> f64 {
+        let start = self.range_ms.map_or(0., |r| r[0]);
+        start + ((ms - start) * fps / 1000.).round() / fps * 1000.
+    }
+
+    /// Preview and editing sample the same frame as the render. Keep the
+    /// original marker times so moving a trim back cannot move any cuts.
+    pub fn sample_time(&self, ms: f64, fps: f64) -> f64 {
+        let [a, z] = self.range_ms.unwrap_or([0., f64::INFINITY]);
+        if ms < a || ms >= z { return ms; }
+        // Rounding to the nearest frame puts all earlier markers before
+        // this frame's half-open upper edge.
+        (self.frame_time(ms, fps) + 500. / fps).min(z) - 1e-5
+    }
+
+    pub fn index(&self, ms: f64) -> usize {
+        self.shots.partition_point(|s| s.at_ms <= ms + 1e-6)
+    }
+
+    /// A snapshot for the projector, proof or controls.
+    pub fn at(&self, ms: f64) -> Self {
+        let mut c = Self {
+            shots: Vec::new(), layout: self.layout.clone(), projection: self.projection.clone(), ..*self
+        };
+        let i = self.index(ms);
+        if i > 0 { c.set_view(self.shots[i-1].view); }
+        c
+    }
+
+    pub fn edit(&mut self, ms: f64, f: impl FnOnce(&mut Self)) {
+        let i = self.index(ms);
+        let first = self.view();
+        if i > 0 { self.set_view(self.shots[i-1].view); }
+        f(self);
+        if i > 0 {
+            self.shots[i-1].view = self.view();
+            self.set_view(first);
+        }
+    }
+
+    pub fn split(&mut self, ms: f64) {
+        let i = self.index(ms);
+        let prev = if i == 0 { 0. } else { self.shots[i-1].at_ms };
+        if ms > prev + 1e-6 {
+            self.shots.insert(i, Shot { at_ms: ms, view: self.at(ms).view() });
+        }
+    }
+
+    pub fn join(&mut self, ms: f64) {
+        let i = self.index(ms);
+        if i > 0 { self.shots.remove(i - 1); }
+    }
+
+    fn angles(&self) -> [f64; 5] {
+        [self.aim.yaw, self.aim.pitch, self.roll, self.h_fov, self.v_fov_eff()]
+    }
+
+    /// One entry per change of pixels, in source time. Hidden views still
+    /// determine which settings are in force on the first frame of a trim.
+    fn render_views(&self) -> Vec<(f64, [f64; 5])> {
+        let [a, z] = self.range_ms.unwrap_or([0., f64::INFINITY]);
+        let mut cfg = self.at(a);
+        let mut out = vec![(a, cfg.angles())];
+        for s in &self.shots[self.index(a)..] {
+            if s.at_ms >= z - 1e-6 { break; }
+            cfg.set_view(s.view);
+            let angles = cfg.angles();
+            if out.last().unwrap().1 != angles {
+                out.push((s.at_ms, angles));
+            }
+        }
+        out
+    }
+
+    fn timeline(&self, fps: f64) -> Vec<(usize, [f64; 5])> {
+        let views = self.render_views();
+        let a = views[0].0;
+        let mut out = vec![(0, views[0].1)];
+        for (t, angles) in views.into_iter().skip(1) {
+            let frame = ((t - a) * fps / 1000.).round() as usize;
+            if out.last().unwrap().0 == frame { out.pop(); }
+            if out.last().is_none_or(|v| v.1 != angles) { out.push((frame, angles)); }
+        }
+        out
+    }
+
+    pub fn jumps(&self, fps: f64) -> Vec<usize> {
+        self.timeline(fps).into_iter().skip(1).map(|s| s.0).collect()
+    }
+
     /// `v_fov` from `h_fov` and the output aspect (rectilinear), unless pinned.
     /// The same rule `projector.rs` applies before it draws, and
     /// `vr_project.py`'s `auto_v_fov` before it calls v360.
@@ -205,7 +322,7 @@ impl Config {
     /// height is the encode spec's, so the projected video lands in exactly the
     /// shape every flat source lands in.
     pub fn filter_prefix(&self, out_h: u32) -> String {
-        let project = self.projection_filter(out_h);
+        let project = self.projection_filter(out_h, 30.0);
         match self.crop_expr() {
             Some(crop) => format!("{crop},{project}"),
             None => project,
@@ -214,11 +331,34 @@ impl Config {
 
     /// Project an already isolated eye, using the same geometry for both
     /// semi-planar hardware surfaces and software frames.
-    pub(crate) fn projection_filter(&self, out_h: u32) -> String {
+    pub(crate) fn projection_filter(&self, out_h: u32, fps: f64) -> String {
         let out_h = out_h.max(2) & !1;
         let out_w = ((out_h as f64 * self.out_w as f64 / self.out_h as f64).round() as u32).max(2)
             & !1;
-        self.v360_expr(self.aim.yaw, self.aim.pitch, out_w, out_h)
+        let steps = self.timeline(fps);
+        let [yaw, pitch, roll, h_fov, v_fov] = steps[0].1;
+        let mut base = self.at(0.);
+        (base.roll, base.h_fov, base.v_fov) = (roll, h_fov, Some(v_fov));
+        let projection = base.v360_expr(yaw, pitch, out_w, out_h);
+        if steps.len() == 1 { return projection; }
+
+        let mut changes = Vec::new();
+        for pair in steps.windows(2) {
+            let (frame, angles) = pair[1];
+            let mut cmds = Vec::new();
+            for (i, name) in ["yaw", "pitch", "roll", "h_fov", "v_fov"].iter().enumerate() {
+                if pair[0].1[i] != angles[i] {
+                    cmds.push(format!("v360 {name} {}", angles[i]));
+                }
+            }
+            // Place the command between two frame PTSs. Rounding a repeating
+            // fraction to ffmpeg microseconds must never delay it a frame.
+            let at = (frame as f64 - 0.5) / fps;
+            changes.push(format!("{at:.6} {}", cmds.join(",")));
+        }
+        // fps has already set the time base. Reset rotations so successive
+        // changes are absolute, even when only roll or zoom is changed.
+        format!("setpts=N,sendcmd=c='{}',{projection}:reset_rot=1", changes.join(";"))
     }
 
     /// The effective `[t0, t1]` on the source clock, clamped into the video.
@@ -272,26 +412,27 @@ impl Config {
     /// pixels the encoder sees. Folded into the cache key, so re-aiming a video
     /// gets its own working directory instead of silently reusing a transcode
     /// of the old aim.
-    pub fn key(&self) -> String {
+    pub fn key(&self, fps: f64) -> String {
         // the render-affecting fields only: `touched` is bookkeeping, and a
         // skipped config produces no VR stage at all
         let mut h = blake3::Hasher::new();
         for s in [&self.layout, &self.projection] {
             h.update(s.as_bytes());
         }
+        let views = self.timeline(fps);
+        let [yaw, pitch, roll, h_fov, v_fov] = views[0].1;
         for f in [
             self.ih_fov,
-            self.h_fov,
-            self.v_fov_eff(),
-            self.roll,
-            self.out_w as f64,
-            self.out_h as f64,
-            self.aim.yaw,
-            self.aim.pitch,
+            h_fov, v_fov, roll,
+            self.out_w as f64, self.out_h as f64, yaw, pitch,
             self.range_ms.map(|r| r[0]).unwrap_or(-1.0),
             self.range_ms.map(|r| r[1]).unwrap_or(-1.0),
         ] {
             h.update(&f.to_le_bytes());
+        }
+        for (t, angles) in views.into_iter().skip(1) {
+            h.update(&(t as u64).to_le_bytes());
+            for angle in angles { h.update(&angle.to_le_bytes()); }
         }
         h.finalize().to_hex()[..12].to_string()
     }
@@ -443,11 +584,15 @@ pub fn sidecar_path(cache_root: &Path, video: &Path) -> Result<PathBuf> {
 }
 
 pub fn load(path: &Path) -> Option<Config> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    let mut cfg: Config = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    // A saved file without the pending flag is an accepted legacy aim.
+    if !cfg.pending { cfg.touched = true; }
+    (cfg.shots.first().is_none_or(|s| s.at_ms > 0.)
+        && cfg.shots.windows(2).all(|s| s[0].at_ms < s[1].at_ms)).then_some(cfg)
 }
 
 pub fn save(path: &Path, cfg: &Config) -> Result<()> {
-    std::fs::write(path, serde_json::to_vec_pretty(cfg)?)
+    crate::cache::save_json(path, cfg)
         .with_context(|| format!("could not write {}", path.display()))?;
     Ok(())
 }
@@ -527,10 +672,12 @@ pub fn eyes(clip: &Clip, t_ms: f64, n: usize, fps: f64, w: u32, wanted: &dyn Fn(
         vf.push(format!("fps={fps}"));
     }
     vf.push(format!("scale={w}:{h}"));
-    let t = t_ms.clamp(0.0, (clip.dur_ms - 50.0).max(0.0));
+    let t = t_ms.clamp(0.0, (clip.dur_ms - 1.0).max(0.0));
+    // Seek at or just before the frame PTS, never a rounded millisecond after it.
+    let seek = (t * 1000.).floor() / 1_000_000.;
     let mut c = crate::proc::command("ffmpeg");
     c.args(["-nostdin", "-loglevel", "error"])
-        .args(["-ss", &format!("{:.3}", t / 1000.0)])
+        .args(["-ss", &format!("{seek:.6}")])
         .arg("-i")
         .arg(&clip.src)
         .args(["-an", "-frames:v", &n.to_string(), "-vf", &vf.join(",")])
@@ -563,6 +710,73 @@ pub fn reference(eye: &Eye, cfg: &Config, w: usize, h: usize, wanted: &dyn Fn() 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trims_keep_hidden_shots_and_same_views_keep_the_render() {
+        let mut c = Config { touched: true, ..Default::default() };
+        let key = c.key(30.);
+        c.split(1000.);
+        c.split(2000.);
+        c.split(3000.);
+        c.pending = true;
+        assert_eq!(key, c.key(30.));
+        let mut c: Config = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert!(!c.answered());
+        assert_eq!(c.shots.len(), 3);
+        c.edit(2000., |c| c.roll = 35.);
+        assert_ne!(key, c.key(30.));
+        assert_eq!(c.jumps(30.), [60, 90]);
+        c.range_ms = Some([1500., 3000.]);
+        assert_eq!(c.jumps(30.), [15]);
+        assert_eq!(c.at(1999.).roll, 0.);
+        assert_eq!(c.at(2000.).roll, 35.);
+        c.edit(2000., |c| c.v_fov = Some(60.));
+        c.join(2000.);
+        assert!(c.at(2000.).v_fov.is_none());
+        assert_eq!(c.at(2000.).roll, 0.);
+        assert!(c.jumps(30.).is_empty());
+        c.range_ms = None;
+        assert_eq!(c.shots.len(), 2);
+        assert_eq!(key, c.key(30.));
+    }
+
+    #[test]
+    fn a_saved_but_unanswered_view_and_a_legacy_sidecar_are_distinct() {
+        let dir = std::env::temp_dir().join(format!("gs-sidecar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aim.json");
+        let mut c = Config { touched: true, pending: true, ..Default::default() };
+        c.split(1000.);
+        c.edit(1000., |c| c.v_fov = Some(c.v_fov_eff()));
+        assert_eq!(c.key(30.), Config::default().key(30.));
+        save(&path, &c).unwrap();
+        let pending = load(&path).unwrap();
+        assert!(!pending.answered());
+        assert!(pending.at(1000.).v_fov.is_some());
+        assert!(pending.at(0.).v_fov.is_none());
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("pending");
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let cfg = load(&path).unwrap();
+        assert!(cfg.answered() && cfg.shots.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_and_projection_share_a_grid_after_a_fractional_trim() {
+        let mut c = Config { range_ms: Some([10., 4000.]), ..Default::default() };
+        c.split(1000.);
+        c.edit(1000., |c| c.roll = 9.);
+        assert_eq!(c.jumps(30.), [30]);
+        for frame in [29, 30, 31] {
+            let ms = 10. + frame as f64 / 30. * 1000.;
+            let preview = c.at(c.sample_time(ms, 30.));
+            assert_eq!(preview.roll, if frame >= 30 { 9. } else { 0. });
+        }
+        let mut shifted = c.clone();
+        shifted.shots[0].at_ms = 1011.;
+        assert_eq!(shifted.key(30.), c.key(30.));
+    }
 
     #[test]
     fn v_fov_follows_the_output_aspect() {
@@ -625,7 +839,7 @@ mod tests {
     #[test]
     fn the_cache_key_moves_with_every_render_affecting_field() {
         let base = Config::default();
-        let k = base.key();
+        let k = base.key(30.);
         for c in [
             Config { aim: Aim { yaw: 1.0, pitch: 0.0 }, ..base.clone() },
             Config { aim: Aim { yaw: 0.0, pitch: 1.0 }, ..base.clone() },
@@ -635,11 +849,11 @@ mod tests {
             Config { range_ms: Some([0.0, 1000.0]), ..base.clone() },
             Config { out_w: 1280, out_h: 720, ..base.clone() },
         ] {
-            assert_ne!(k, c.key(), "key did not move");
+            assert_ne!(k, c.key(30.), "key did not move");
         }
         // bookkeeping does NOT move it: marking a sidecar touched must not
         // throw away a transcode that is still correct
-        assert_eq!(k, Config { touched: true, ..base }.key());
+        assert_eq!(k, Config { touched: true, ..base }.key(30.));
     }
 
     // The encoder squashes every clip into a square (`scale=enc_res:enc_res`),

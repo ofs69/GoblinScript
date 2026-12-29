@@ -34,11 +34,23 @@ enum Grab {
     Bar,
 }
 
+struct Undo {
+    frame: usize,
+    segs: Vec<(usize, Rect)>,
+    hand: Vec<bool>,
+}
+
 pub struct Crop {
+    past: Vec<Undo>,
+    dragging: Option<usize>,
+    stepped: bool,
+    pub backup: bool,
+    pub checkpoint: Option<Box<dyn Fn(crate::autocrop::Plan)>>,
     focus: FocusHandle,
     pub ask: Ask,
     ed: Editor,
     player: Option<Player>,
+    dims: Option<(usize, usize)>,
     error: Option<String>,
     grab: Option<Grab>,
     round: bool,
@@ -57,6 +69,9 @@ pub struct Crop {
 impl EventEmitter<Cropped> for Crop {}
 
 const CMDS: &[Cmd] = &[
+    cmd("split", &["c"], "shot.split"),
+    cmd("join", &["delete"], "shot.join"),
+    cmd("undo", &["ctrl-z"], "bench.key.undo"),
     cmd("play", &["space"], "crop.key.play"),
     cmd("frame-", &["left"], "crop.key.frame"),
     cmd("frame+", &["right"], ""),
@@ -110,9 +125,15 @@ impl Crop {
             focus: cx.focus_handle(),
             ed: Editor::new(&ask.plan),
             player: None,
+            dims: None,
             error: None,
             grab: None,
-            round: true,
+            round: false,
+            past: vec![],
+            dragging: None,
+            stepped: false,
+            backup: false,
+            checkpoint: None,
             goblin: false,
             shape: true,
             list: UniformListScrollHandle::new(),
@@ -142,6 +163,7 @@ impl Crop {
                             dur_ms: c.ask.dur_ms,
                             fps: c.ask.fps,
                         };
+                        c.dims = Some(dims);
                         let mut p = Player::open(reel, dims, false);
                         p.play(true);
                         c.player = Some(p);
@@ -173,6 +195,9 @@ impl Crop {
     pub fn answer(&self) -> Answer {
         self.ed.finish()
     }
+    pub fn redraft(&self) -> bool {
+        self.ed.redraft(self.dims)
+    }
     pub fn changed(&self) -> bool {
         self.ed.changed()
     }
@@ -202,6 +227,7 @@ impl Crop {
     // A deliberate seek chooses the shot to loop before playback can wrap it.
     fn seek(&mut self, t: f64) {
         let Some(p) = &mut self.player else { return };
+        self.stepped = false;
         p.seek(t);
         self.follow_shot();
     }
@@ -212,8 +238,39 @@ impl Crop {
     fn rect(&self) -> Rect {
         self.ed.segs.get(self.at()).map_or(IDENTITY, |s| s.1)
     }
+    fn remember(&mut self) {
+        let frame = self.player.as_ref().map_or(0, |p| p.frame() as usize);
+        if self.past.len() == 200 { self.past.remove(0); }
+        self.past.push(Undo { frame, segs: self.ed.segs.clone(), hand: self.ed.hand.clone() });
+    }
+
+    fn finish_edit(&mut self) {
+        if self.past.last().is_some_and(|u| u.segs == self.ed.segs) {
+            self.past.pop();
+        } else {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        if let Some(checkpoint) = &self.checkpoint {
+            match self.ed.finish() {
+                Answer::Edited(p) => checkpoint(p),
+                Answer::Keep => checkpoint(self.ask.plan.clone()),
+                Answer::Park => unreachable!(),
+            }
+        }
+    }
+
+    fn pause_at(&mut self, frame: usize) {
+        if let Some(p) = &mut self.player {
+            p.play(false);
+            self.seek(frame as f64 / self.ask.fps * 1000.);
+        }
+    }
+
     fn draw(&mut self, r: Rect) {
-        let i = self.at();
+        let i = self.dragging.unwrap_or_else(|| self.at());
         self.ed.set(i, r);
     }
     /// Another size about the same centre.
@@ -251,6 +308,10 @@ impl Crop {
                         // drag on it means "make it smaller, here"
                         (inside && r != IDENTITY).then_some(Grab::Move(r, (x, y)))
                     });
+                if self.grab.is_some() || r == IDENTITY {
+                    self.remember();
+                    self.dragging = Some(self.at());
+                }
                 if self.grab.is_none() && r == IDENTITY {
                     let (s, k) = (MIN_SIDE_FRAC, MIN_SIDE_FRAC / 2.0);
                     self.draw((x - k, y - k, s, s));
@@ -283,11 +344,19 @@ impl Crop {
                     return;
                 }
                 self.grab = None;
+                self.dragging = None;
+                self.finish_edit();
             }
-            Touch::Wheel { by, .. } => self.size(-0.02 * by as f64),
+            Touch::Wheel { by, .. } => {
+                self.remember();
+                self.size(-0.02 * by as f64);
+                self.finish_edit();
+            }
             Touch::Menu { .. } => {
                 let i = self.at();
+                self.remember();
                 self.ed.auto(i);
+                self.finish_edit();
             }
             Touch::Middle { .. } => return,
         }
@@ -322,10 +391,38 @@ impl Screen for Crop {
         cx.notify();
         let shot = self.at();
         const STEP: f64 = 0.02;
+        if self.dragging.is_some() { return; }
+        let edit = matches!(id, "mu" | "md" | "ml" | "mr" | "grow" | "shrink" | "auto" | "autoall" | "all" | "join" | "split");
+        if edit { self.remember(); }
         match (id, &mut self.player) {
-            ("play", Some(p)) => p.toggle(),
-            ("frame-", Some(p)) => p.step(-1),
-            ("frame+", Some(p)) => p.step(1),
+            ("split", Some(p)) => {
+                let frame = p.frame() as usize;
+                if frame != self.ed.segs[shot].0 {
+                    let marks = self.ed.segs.iter().map(|s| s.0).chain(self.ed.faint());
+                    let to = crate::boundaries::snap(frame, marks, self.ask.fps, self.stepped);
+                    self.ed.split(to);
+                    self.pause_at(to);
+                }
+            }
+            ("join", Some(p)) if shot > 0 && !self.ed.locked(shot) => {
+                p.play(false);
+                self.ed.join(shot);
+                self.follow_shot();
+            }
+            ("undo", _) => {
+                if let Some(u) = self.past.pop() {
+                    self.ed.segs = u.segs;
+                    self.ed.hand = u.hand;
+                    self.pause_at(u.frame);
+                    self.save();
+                }
+            }
+            ("play", Some(p)) => { self.stepped = false; p.toggle(); }
+            ("frame-" | "frame+", Some(p)) => {
+                self.stepped = true;
+                p.step(if id == "frame+" { 1 } else { -1 });
+                self.follow_shot();
+            }
             ("sec-" | "sec+", Some(p)) => {
                 let t = p.now() + if id == "sec+" { 1000.0 } else { -1000.0 };
                 self.seek(t);
@@ -352,6 +449,7 @@ impl Screen for Crop {
             ("later", _) => cx.emit(Cropped::Later),
             _ => {}
         }
+        if edit { self.finish_edit(); }
     }
 }
 
@@ -423,6 +521,7 @@ impl Render for Crop {
         };
         let starts: Vec<(f64, bool)> =
             self.ed.segs.iter().zip(&self.ed.hand).map(|(s, h)| (s.0 as f64 * 1000.0 / self.ask.fps, *h)).collect();
+        let faint: Vec<_> = self.ed.faint().map(|f| f as f64 / self.ask.fps * 1000.).collect();
         let (dur, sk2) = (self.ask.dur_ms.max(1.0), sk.clone());
         let bar = move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
             let x = |t: f64| b.origin.x + b.size.width * (t / dur) as f32;
@@ -433,8 +532,10 @@ impl Render for Crop {
             for (i, (t, hand)) in starts.iter().enumerate() {
                 let end = starts.get(i + 1).map_or(dur, |s| s.0);
                 let c = if *hand { fade(sk2.warn, 0.5) } else { fade(sk2.hi_dim, if i % 2 == 0 { 0.45 } else { 0.7 }) };
-                q(x(*t), x(end) - x(*t) - px(1.0), c);
+                q(x(*t), (x(end) - x(*t)).max(px(0.0)), c);
+                if i > 0 { q(x(*t), px(1.), sk2.hi_bright); }
             }
+            for &t in &faint { q(x(t), px(1.), fade(sk2.ink, 0.35)); }
             q(x(now) - px(1.0), px(3.0), sk2.hi_bright);
         };
         let me = cx.entity();
@@ -443,22 +544,39 @@ impl Render for Crop {
         let odd = (r.2 - r.3).abs() > 0.02;
         let n = self.ed.segs.len();
         let many = n > 1;
-        let mut controls = div().flex().flex_wrap().flex_none().items_center().gap_x(px(GAP)).gap_y(px(4.0))
+        let compact = window.viewport_size().width < px(1300.);
+        let width = px(if compact { 32. } else { BAR });
+        let mut controls = div().flex().flex_wrap().flex_none().items_center().gap_x(px(if compact { 5. } else { GAP })).gap_y(px(4.0))
             .px(px(PAD)).py(px((BAR - CTL) / 2.0)).min_h(px(BAR));
         if many {
-            controls = controls.child(sk.sign("shot-", Mark::Back, Tone::Plain).on_click(act(cx, "shot-")).tooltip(hint::<Self>("shot-", t!("crop.prev"))));
+            controls = controls.child(sk.sign("shot-", Mark::Back, Tone::Plain).w(width).on_click(act(cx, "shot-")).tooltip(hint::<Self>("shot-", t!("crop.prev"))));
         }
-        controls = controls.child(sk.sign("play", if playing { Mark::Stop } else { Mark::Right }, Tone::Go).on_click(act(cx, "play")));
+        controls = controls.child(sk.sign("play", if playing { Mark::Stop } else { Mark::Right }, Tone::Go).w(width).on_click(act(cx, "play")));
         if many {
-            controls = controls.child(sk.sign("shot+", Mark::Forward, Tone::Plain).on_click(act(cx, "shot+")).tooltip(hint::<Self>("shot+", t!("crop.next"))));
+            controls = controls.child(sk.sign("shot+", Mark::Forward, Tone::Plain).w(width).on_click(act(cx, "shot+")).tooltip(hint::<Self>("shot+", t!("crop.next"))));
         }
-        controls = controls.child(sk.digits(clock(now, 2), 20.0).px(px(4.0)));
-        if many {
-            controls = controls.child(sk.check("loop", (Icon::Repeat, t!("crop.loop")), self.round).on_click(act(cx, "loop")));
+        let split = self.player.as_ref().is_some_and(|p| p.frame() as usize > self.ed.segs[shot].0);
+        controls = controls
+            .child(sk.sign("split", Icon::Split, if split { Tone::Plain } else { Tone::Off }).w(width)
+                .when(split, |d| d.on_click(act(cx, "split"))).tooltip(hint::<Self>("split", t!("shot.split"))))
+            .children((!self.past.is_empty()).then(|| sk.sign("undo", Icon::Undo, Tone::Plain).w(width)
+                .on_click(act(cx, "undo")).tooltip(hint::<Self>("undo", t!("bench.key.undo")))))
+            .child(sk.digits(clock(now, 2), 20.0).px(px(4.0)));
+        for (id, icon, label, on) in [
+            ("loop", Icon::Repeat, t!("crop.loop"), self.round),
+            ("goblin", Icon::Eye, t!("crop.gview"), self.goblin),
+            ("shape", Icon::Lock, t!("crop.lock"), self.shape),
+        ] {
+            if id == "loop" && !many { continue; }
+            let toggle = if compact {
+                sk.sign(id, icon, if on { Tone::On } else { Tone::Plain }).w(width)
+            } else {
+                sk.check(id, (icon, label), on).pl(px(GAP))
+            };
+            let tip = if id == "goblin" && !compact { t!("crop.gview.title") } else { label };
+            controls = controls.child(toggle.on_click(act(cx, id)).tooltip(hint::<Self>(id, tip)));
         }
         let controls = controls
-            .child(sk.check("goblin", (Icon::Eye, t!("crop.gview")), self.goblin).pl(px(GAP)).on_click(act(cx, "goblin")).tooltip(hint::<Self>("goblin", t!("crop.gview.title"))))
-            .child(sk.check("shape", (Icon::Lock, t!("crop.lock")), self.shape).pl(px(GAP)).on_click(act(cx, "shape")))
             .child(div().flex_1())
             .child(sk.title(words).text_color(line));
         let list = gpui::uniform_list(
@@ -501,14 +619,20 @@ impl Render for Crop {
         // giving a shot back only means something once it was taken
         let mine = self.ed.hand.get(shot) == Some(&true);
         let mut more = div().flex().flex_col().items_start().ml(px(-GAP));
+        if shot > 0 {
+            let locked = self.ed.locked(shot);
+            more = more.child(sk.quiet("join", (Icon::Join, t!("shot.join")))
+                .when(locked, |d| d.opacity(super::skin::OFF).cursor_default().tooltip(super::tip(t!("shot.locked"))))
+                .when(!locked, |d| d.on_click(act(cx, "join")).tooltip(hint::<Self>("join", t!("shot.join")))));
+        }
         if mine {
             more = more.child(sk.quiet("auto", (Icon::Back, t!("crop.auto"))).on_click(act(cx, "auto")));
         }
         if many {
             more = more.child(sk.quiet("all", (Icon::Shots, t!("crop.all"))).on_click(act(cx, "all")));
-            if self.ed.drawn() > 1 {
-                more = more.child(sk.quiet("autoall", (Icon::Back, t!("crop.autoall"))).on_click(act(cx, "autoall")));
-            }
+        }
+        if self.ed.altered() {
+            more = more.child(sk.quiet("autoall", (Icon::Back, t!("crop.autoall"))).on_click(act(cx, "autoall")));
         }
         let side = side
             .child(more
@@ -516,16 +640,18 @@ impl Render for Crop {
                     sk.quiet("rest", (Icon::Wand, if self.others == 1 { t!("crop.rest.one").to_string() } else { t!("crop.rest", n = self.others) })).on_click(act(cx, "rest"))
                         .tooltip(hint::<Self>("rest", t!("crop.rest.title")))
                 }))
-                .child(sk.quiet("later", if self.again { (Icon::Back, t!("common.cancel")) } else { (Icon::Clock, t!("crop.later")) }).on_click(act(cx, "later"))))
-            .child(
-                sk.main("done", (Icon::Check, t!("crop.done")), Tone::Go)
-                    .on_click(act(cx, "done")),
-            );
+                .children((!self.again).then(|| sk.quiet("later", (Icon::Clock, t!("crop.later"))).on_click(act(cx, "later")))))
+            .children((self.backup && self.redraft()).then(|| sk.prose(t!("shot.backup")).text_color(sk.warn)))
+            .child(super::draft_actions(&sk, cx, self.again, t!("crop.done")));
         let body = div().flex().size_full()
             .child(
                 div().flex().flex_col().flex_1().min_w_0()
                     .child(div().px(px(PAD)).h(px(BAR)).flex().flex_none().items_center()
                         .child(sk.bold(sk.text(self.ask.name.clone())).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+                        .children(many.then(|| {
+                            let (a, z) = self.stretch(shot);
+                            sk.number(format!("{} – {}", clock(a, 2), clock(z, 2))).mr(px(GAP))
+                        }))
                         .children((self.others > 0).then(|| sk.label(t!("crop.more", n = self.others)))))
                     .child(sk.well().flex_1().min_h_0().p(px(PAD)).cursor_move()
                         .child(surface("picture", &me, true, ink, |c, t, b, _, cx| c.on_picture(t, b, cx)).size_full())

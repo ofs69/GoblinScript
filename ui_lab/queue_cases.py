@@ -107,3 +107,11 @@ for i, phase in enumerate(["failed", "skipped", "stopped", "crop"]):
     board("batch." + phase, f"click:{2*i+1} board.at={2*i}",
           *confirm,
           f"click:alike queue.phases.{2*i}={now} queue.phases.{2*i+1}={now} queue.n=8", fixture="batch")
+
+board("reaim-cancel", "click:reaim place=aim aim.again=true", "key:c", "key:d", "click:later place=board queue.phases.0=Ready",
+      "click:reaim aim.shots=1 aim.yaw=0", fixture="ready.vr")
+board("reaim-marker", "click:reaim", "key:c", "click:done place=board queue.phases.0=Ready",
+      "click:reaim aim.shots=2", "key:right", "key:w", "click:done place=board queue.phases.0=Checking", fixture="ready.vr")
+
+board("reaim-edited", "click:reaim place=aim aim.backup=true aim.fresh=true",
+      "key:d", "click:later place=board queue.phases.0=Ready", fixture="ready.vr.edited", rows=STRESS)

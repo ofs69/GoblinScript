@@ -76,6 +76,28 @@ struct CutsFile {
     cuts: Vec<f64>,
 }
 
+/// Stage editable state beside its destination. A failed write must leave
+/// the last usable framing (or script) intact.
+pub fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    replace(path, &serde_json::to_vec_pretty(value)?)
+}
+
+pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{id}.part", std::process::id()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 pub struct Cache {
     pub dir: PathBuf,
 }
@@ -86,11 +108,11 @@ impl Cache {
     /// A VR aim is part of the key, not a detail on the side: re-aiming a clip
     /// changes every pixel the encoder will see, so it has to get its own
     /// working directory rather than silently reuse a transcode of the old aim.
-    pub fn open(root: &Path, video: &Path, vr: Option<&crate::vr::Config>) -> Result<Self> {
+    pub fn open(root: &Path, video: &Path, vr: Option<&crate::vr::Config>, fps: f64) -> Result<Self> {
         let mut key = fingerprint(video)?;
         if let Some(v) = vr {
             key.push('-');
-            key.push_str(&v.key());
+            key.push_str(&v.key(fps));
         }
         let dir = root.join(key);
         std::fs::create_dir_all(&dir)
@@ -302,10 +324,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let (a, b) = (root.join("a.mp4"), root.join("b \u{fc}.mp4"));
         std::fs::write(&a, "a video").unwrap();
-        let dir = Cache::open(&root, &a, None).unwrap().dir;
+        let dir = Cache::open(&root, &a, None, 30.).unwrap().dir;
         assert_eq!(name_of(&dir).as_deref(), Some("a.mp4"));
         std::fs::rename(&a, &b).unwrap();
-        assert_eq!(Cache::open(&root, &b, None).unwrap().dir, dir);
+        assert_eq!(Cache::open(&root, &b, None, 30.).unwrap().dir, dir);
         assert_eq!(name_of(&dir).as_deref(), Some("b \u{fc}.mp4"));
         std::fs::remove_dir_all(&root).unwrap();
     }

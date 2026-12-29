@@ -22,12 +22,8 @@
 //!   retuned constant. The aim was made against the picture, not against the
 //!   recipe.
 //!
-//! What it deliberately does NOT do is change WHEN a rect changes: the segment
-//! starts are the detected cuts, and a rect that moved mid-shot would be a
-//! camera move the source never had. The encoder reads it as motion: on four
-//! drawn clips, a rect that changed from the whole frame to a 0.7 zoom inside a
-//! shot threw the script off for 3 s after it and for 3 s and more before it,
-//! by 15 to 24 of 100 at its worst. It edits which rect a shot gets.
+//! Editable starts and decode segments have different jobs. A split can
+//! change the generator's cuts without changing a single decoded pixel.
 
 use std::path::PathBuf;
 
@@ -80,8 +76,6 @@ pub struct Editor {
     /// One entry per shot: where it starts (frame), and the rect it is to be
     /// drafted with.
     pub segs: Vec<(usize, Rect)>,
-    /// The probe's own rects for those same shots -- what "auto" restores.
-    auto: Vec<(usize, Rect)>,
     /// A rect here was drawn by hand rather than voted for.
     pub hand: Vec<bool>,
     /// The rects it was opened with.
@@ -94,27 +88,58 @@ fn at(segs: &[(usize, Rect)], frame: usize) -> Rect {
 }
 
 impl Editor {
-    /// Open a plan, also one that was edited before: there, shots that were
-    /// given the same rect are one segment (`finish`), and the probe's own list
-    /// is what still knows where each of them starts.
     pub fn new(plan: &Plan) -> Editor {
-        let mut starts: Vec<usize> = plan.auto.iter().chain(&plan.segs).map(|s| s.0).collect();
-        starts.sort_unstable();
-        starts.dedup();
-        let segs: Vec<_> = starts.iter().map(|&f| (f, at(&plan.segs, f))).collect();
-        let auto: Vec<_> = starts.iter().map(|&f| (f, at(&plan.auto, f))).collect();
+        let mut src = plan.clone();
+        if src.shots.active.is_empty() {
+            src.prepare(&[], vec![]);
+        }
+        let segs: Vec<_> = src.shots.active.iter().map(|&f| (f, at(&src.segs, f))).collect();
         Editor {
-            hand: segs.iter().zip(&auto).map(|(s, a)| !same(s.1, a.1)).collect(),
-            was: segs.clone(),
-            segs,
-            auto,
-            src: plan.clone(),
+            hand: segs.iter().map(|&(f, r)| !same(r, at(&src.auto, f))).collect(),
+            was: segs.clone(), segs, src,
         }
     }
 
-    /// Whether any shot has another rect than it was opened with.
     pub fn changed(&self) -> bool {
-        self.segs.iter().zip(&self.was).any(|(a, b)| !same(a.1, b.1))
+        self.segs.len() != self.was.len() ||
+            self.segs.iter().zip(&self.was).any(|(a, b)| a.0 != b.0 || !same(a.1, b.1))
+    }
+
+    /// A subpixel drag can be worth saving without invalidating the script.
+    pub fn redraft(&self, dims: Option<(usize, usize)>) -> bool {
+        let Some((w, h)) = dims else { return self.changed() };
+        let pixels = |r| crate::autocrop::crop_arg(r, w, h);
+        self.segs.len() != self.was.len() || self.segs.iter().zip(&self.was).any(|(a, b)| {
+            a.0 != b.0 || (!same(a.1, b.1) && pixels(a.1) != pixels(b.1))
+        })
+    }
+
+    pub fn altered(&self) -> bool {
+        self.drawn() != 0 || self.segs.iter().map(|s| s.0).ne(self.src.shots.automatic.iter().copied())
+    }
+
+    pub fn locked(&self, shot: usize) -> bool {
+        self.src.shots.locked.binary_search(&self.segs[shot].0).is_ok()
+    }
+
+    pub fn faint(&self) -> impl Iterator<Item = usize> + '_ {
+        self.src.shots.automatic.iter().copied()
+            .filter(|&f| self.segs.binary_search_by_key(&f, |s| s.0).is_err())
+    }
+
+    pub fn split(&mut self, frame: usize) {
+        let i = self.shot_at(frame);
+        if frame <= self.segs[i].0 { return; }
+        let rect = self.segs[i].1;
+        self.segs.insert(i + 1, (frame, rect));
+        self.hand.insert(i + 1, !same(rect, at(&self.src.auto, frame)));
+    }
+
+    pub fn join(&mut self, i: usize) {
+        if i > 0 && i < self.segs.len() && !self.locked(i) {
+            self.segs.remove(i);
+            self.hand.remove(i);
+        }
     }
 
     /// The shot a frame falls in.
@@ -127,7 +152,7 @@ impl Editor {
     pub fn set(&mut self, shot: usize, r: Rect) {
         if let (Some(r), Some(s)) = (legal(r), self.segs.get_mut(shot)) {
             s.1 = r;
-            self.hand[shot] = true;
+            self.hand[shot] = !same(r, at(&self.src.auto, s.0));
         }
     }
 
@@ -140,15 +165,14 @@ impl Editor {
     /// Back to the probe's own rect, and no longer counted as drawn.
     pub fn auto(&mut self, shot: usize) {
         if shot < self.segs.len() {
-            self.segs[shot].1 = self.auto[shot].1;
+            self.segs[shot].1 = at(&self.src.auto, self.segs[shot].0);
             self.hand[shot] = false;
         }
     }
 
     pub fn auto_all(&mut self) {
-        for i in 0..self.segs.len() {
-            self.auto(i);
-        }
+        self.segs = self.src.shots.automatic.iter().map(|&f| (f, at(&self.src.auto, f))).collect();
+        self.hand = vec![false; self.segs.len()];
     }
 
     pub fn drawn(&self) -> usize {
@@ -161,7 +185,7 @@ impl Editor {
     /// A plan that came in drawn by hand is never "the goblins' own", also when
     /// it was left as it is or every shot was given back.
     pub fn finish(&self) -> Answer {
-        if self.drawn() == 0 && !self.src.manual {
+        if !self.altered() && !self.src.manual {
             return Answer::Keep;
         }
         // consecutive equal rects are one decode segment again: the merge the
@@ -173,14 +197,11 @@ impl Editor {
                 _ => segs.push((start, r)),
             }
         }
-        Answer::Edited(Plan {
-            auto: self.auto.clone(),
-            segs,
-            manual: true,
-            grid: self.src.grid,
-            escape_share: self.src.escape_share,
-            placed: 0,
-        })
+        let mut plan = self.src.clone();
+        plan.shots.active = self.segs.iter().map(|s| s.0).collect();
+        plan.manual = self.altered();
+        plan.segs = segs;
+        Answer::Edited(plan)
     }
 }
 
@@ -215,6 +236,7 @@ mod tests {
         let segs: Vec<(usize, Rect)> =
             rects.iter().enumerate().map(|(i, &r)| (i * 900, r)).collect();
         Editor::new(&Plan {
+            shots: Default::default(),
             auto: segs.clone(),
             segs,
             manual: false,
@@ -222,6 +244,41 @@ mod tests {
             escape_share: 0.03,
             placed: 0,
         })
+    }
+
+    #[test]
+    fn joins_and_equal_splits_are_independent_of_decode_segments() {
+        let mut plan = opened(&[IDENTITY]).src;
+        plan.prepare(&[600, 900], vec![600]);
+        let mut e = Editor::new(&plan);
+        e.join(1);
+        assert_eq!(e.segs.len(), 3);
+        e.join(2);
+        e.split(601);
+        assert!(e.changed());
+        let p = edited(&e);
+        assert_eq!(p.segs.len(), 1);
+        assert_eq!(p.shots.active, [0, 600, 601]);
+        let mut e = Editor::new(&p);
+        assert_eq!(e.faint().collect::<Vec<_>>(), [900]);
+        e.split(900);
+        e.split(900);
+        assert_eq!(edited(&e).shots.active, [0, 600, 601, 900]);
+        e.auto_all();
+        assert_eq!(edited(&e).shots.active, [0, 600, 900]);
+    }
+
+    #[test]
+    fn only_different_pixels_or_cuts_need_a_new_draft() {
+        let mut e = opened(&[(0.1, 0.1, 0.7, 0.7)]);
+        e.set(0, (0.1001, 0.1, 0.7, 0.7));
+        assert!(e.changed());
+        assert!(!e.redraft(Some((640, 360))));
+        e.split(70);
+        assert!(e.redraft(Some((640, 360))));
+        e.join(1);
+        e.set(0, (0.11, 0.1, 0.7, 0.7));
+        assert!(e.redraft(Some((640, 360))));
     }
 
     fn edited(e: &Editor) -> Plan {

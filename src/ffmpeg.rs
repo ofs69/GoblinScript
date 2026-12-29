@@ -410,9 +410,8 @@ fn with_fallback(
 ///
 /// With a `vr` config the same pass ALSO flattens the source: `crop` the eye,
 /// `v360` it to a flat viewport at the saved aim, and the scale/fps chain below
-/// takes it from there. One pass, no intermediate render -- and because the aim
-/// is static, v360 builds its projection LUT once instead of per frame, so this
-/// costs about what a flat transcode of the same footage costs. A trimmed range
+/// takes it from there. A change of view updates the projection map on the
+/// first frame of the new shot in that same pass. A trimmed range
 /// becomes an input seek, which is frame-accurate under re-encode.
 ///
 /// Calls `on_progress` with a 0..1 fraction as ffmpeg reports it; `total_ms`
@@ -492,11 +491,13 @@ fn norm_filter(spec: &Transcode, vr: Option<&crate::vr::Config>, hw: Option<&str
     vf.push_str(",format=yuv420p|yuv420p10le");
     if let Some(v) = vr {
         vf.push(',');
-        if hw.is_some() {
-            vf.push_str(&v.projection_filter(spec.height));
-        } else {
-            vf.push_str(&v.filter_prefix(spec.height));
+        if hw.is_none() {
+            if let Some(crop) = v.crop_expr() {
+                vf.push_str(crop);
+                vf.push(',');
+            }
         }
+        vf.push_str(&v.projection_filter(spec.height, spec.fps));
     }
     vf.push_str(&format!(",scale=-2:{}:flags=bicubic", spec.height));
     vf
@@ -541,8 +542,21 @@ fn run_transcode(
     cmd.arg("-i")
         .arg(&src.path)
         .args(["-map", "0:v:0", "-map", "0:a:0?"]);
-    cmd.args(["-vf", &vf])
-        .args(["-c:v", "libx264", "-crf", &spec.crf.to_string()])
+    // Long shot lists can exceed the Windows command-line limit.
+    struct FilterFile(std::path::PathBuf);
+    impl Drop for FilterFile {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    let script = part.with_extension("filters");
+    let long = vf.len() > 16_000;
+    let _cleanup = long.then(|| FilterFile(script.clone()));
+    if long {
+        std::fs::write(&script, &vf)?;
+        cmd.arg("-/filter:v").arg(&script);
+    } else {
+        cmd.args(["-vf", &vf]);
+    }
+    cmd.args(["-c:v", "libx264", "-crf", &spec.crf.to_string()])
         .args(["-preset", &spec.preset])
         .args(["-pix_fmt", "yuv420p"])
         .args(["-g", &gop.to_string(), "-keyint_min", &gop.to_string()])
@@ -1103,7 +1117,7 @@ mod tests {
         for layout in ["sbs", "tb", "mono"] {
             let cfg = crate::vr::Config { layout: layout.into(), ..Default::default() };
             let crop = cfg.crop_expr().map(|s| format!("{s},")).unwrap_or_default();
-            let project = cfg.projection_filter(480);
+            let project = cfg.projection_filter(480, 30.0);
             for surface in ["nv12", "p010le"] {
                 assert_eq!(
                     norm_filter(&spec(), Some(&cfg), Some(surface)),
@@ -1114,6 +1128,44 @@ mod tests {
                 norm_filter(&spec(), Some(&cfg), None),
                 format!("fps=30,{pin},{crop}{project},scale=-2:480:flags=bicubic"),
             );
+        }
+    }
+
+    /// Compare each frame to an independent fixed projection, including the
+    /// return to the original direction. Simulate downloaded hardware surfaces
+    /// so the test also runs on a machine without a hardware decoder.
+    #[test]
+    #[ignore = "uses real FFmpeg, run serially"]
+    fn timed_views_match_fixed_projections() {
+        let spec = Transcode { height: 90, ..spec() };
+        let mut cfg = crate::vr::Config { range_ms: Some([1000., 2000.]), ..Default::default() };
+        cfg.split(500.);
+        cfg.edit(500., |c| c.aim.yaw = 10.);
+        for t in [1100., 1200., 1300., 1400., 1500., 2000.] {
+            cfg.split(t);
+        }
+        cfg.edit(1100., |c| c.roll = -6.);
+        cfg.edit(1200., |c| { c.roll = -6.; c.h_fov = 70.; });
+        cfg.edit(1300., |c| { c.aim.yaw = -50.; c.aim.pitch = 4.; c.v_fov = Some(49.); });
+        cfg.edit(2000., |c| c.roll = 90.);
+        assert_eq!(cfg.jumps(spec.fps), [3, 6, 9, 12]);
+        for surface in [None, Some("nv12"), Some("p010le")] {
+            let render = |c: &crate::vr::Config| {
+                let filter = norm_filter(&spec, Some(c), surface).replace("hwdownload,", "");
+                let out = crate::proc::command("ffmpeg")
+                    .args(["-v", "error", "-f", "lavfi", "-ss", "1", "-t", "1", "-i", "testsrc2=s=512x256:r=60:d=3"])
+                    .args(["-vf", &filter, "-pix_fmt", "yuv420p", "-f", "framehash", "-"])
+                    .output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8(out.stdout).unwrap().lines()
+                    .filter(|s| !s.starts_with('#')).map(str::to_owned).collect::<Vec<_>>()
+            };
+            let actual = render(&cfg);
+            assert_eq!(actual.len(), 30);
+            for (a, z) in [(0, 3), (3, 6), (6, 9), (9, 12), (12, 30)] {
+                let reference = render(&cfg.at(1000. + a as f64 / spec.fps * 1000.));
+                assert_eq!(actual[a..z], reference[a..z], "{surface:?}, frames {a}..{z}");
+            }
         }
     }
 

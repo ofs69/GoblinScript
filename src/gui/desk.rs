@@ -67,6 +67,9 @@ pub struct Desk {
     /// noticed before it is written over.
     #[serde(default)]
     pub stamp: Option<u64>,
+    /// A bench write is outstanding or its last attempt failed.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 fn ten() -> f64 {
@@ -85,6 +88,7 @@ impl Desk {
             span_s: ten(),
             ease: None,
             stamp: None,
+            pending: false,
         }
     }
 }
@@ -143,10 +147,32 @@ impl Script {
         }
         if let Some(now) = now {
             desk.stamp = now;
+            desk.pending = false;
             desk.take = desk.base.clone();
         }
         drop(desk);
         *self.held.lock().unwrap() = Some(d);
+    }
+
+    /// Serialize with the bench writer. If its most recent save failed or
+    /// is still queued, finish that exact take before authorizing a redraft.
+    pub fn protect(&self, bundle: &Bundle, dst: &Path) -> Result<()> {
+        let mut held = self.held.lock().unwrap();
+        let desk = self.desk.lock().unwrap().clone();
+        if desk.pending {
+            let d = held.as_mut().context("open the script to finish saving its edits")?;
+            let (s, bb) = version(d, bundle, &desk.take)?;
+            save_theirs(dst, desk.stamp)?;
+            keep::work(dst)?;
+            let bytes = crate::styled_bytes(&s, &bb.manifest, &desk.take.params, &desk.take.edits)?;
+            if !desk.take.edits.is_empty() { keep::copy_bytes(dst, &bytes)?; }
+            crate::cache::replace(dst, &bytes)?;
+            let mut current = self.desk.lock().unwrap();
+            current.stamp = stamp(dst);
+            current.pending = false;
+        }
+        keep::work(dst)?;
+        Ok(())
     }
 
     /// Keep what is about to be written over, to compare the new draft with.
@@ -380,19 +406,22 @@ fn size_of(video: &Path, sizes: &mut Sizes) -> Result<(usize, usize)> {
 }
 
 fn work(bundle: &Bundle, w: &Wish, sizes: &mut Sizes) -> Result<Look> {
+    let mut guard = w.script.held.lock().unwrap();
     let mut desk = w.script.desk.lock().unwrap().clone();
     let before = w.script.before.lock().unwrap().clone();
-    let mut guard = w.script.held.lock().unwrap();
     let d = guard.as_mut().context("this script is not in hand")?;
     let mut saved = None;
     let mut made = None;
     if w.write || w.trial.is_none() {
         made = Some(compose(d, bundle, &desk, before.clone())?);
     }
-    if let Some((s, _, bb)) = made.as_ref().filter(|_| w.write) {
+    if let Some((s, _, bb)) = made.as_ref().filter(|_| w.write && desk.pending) {
         saved = save_theirs(&d.dst, desk.stamp)?;
         write_styled(&d.dst, s, &bb.manifest, &desk.take.params, &desk.take.edits)?;
-        w.script.desk.lock().unwrap().stamp = stamp(&d.dst);
+        let mut current = w.script.desk.lock().unwrap();
+        current.stamp = stamp(&d.dst);
+        current.pending = current.take != desk.take;
+        drop(current);
         if let Some(moved) = &w.script.moved {
             moved(&desk.take.params);
         }

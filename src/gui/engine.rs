@@ -132,6 +132,34 @@ impl StageRate {
     }
 }
 
+/// Bind an unfinished correction to its render. Old ledgers stored only
+/// rectangles. An edit for a different VR view cannot be applied here.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ParkedCrop {
+    Current { dir: PathBuf, segs: Vec<(usize, autocrop::Rect)>, shots: autocrop::Shots, manual: bool },
+    Legacy(Vec<(usize, autocrop::Rect)>),
+}
+
+impl ParkedCrop {
+    fn restore(&self, ask: &cropedit::Ask) -> Option<autocrop::Plan> {
+        let mut plan = ask.plan.clone();
+        match self {
+            Self::Current { dir, segs, shots, manual } => {
+                if *dir != ask.dir { return None; }
+                plan.segs.clone_from(segs);
+                plan.shots.clone_from(shots);
+                plan.manual = *manual;
+            }
+            Self::Legacy(segs) => {
+                plan.segs.clone_from(segs);
+                plan.manual = true;
+            }
+        }
+        plan.is_runnable().then_some(plan)
+    }
+}
+
 pub struct JobState {
     pub phase: Phase,
     /// The stage in flight: its catalog key, and its counter where it has one.
@@ -146,8 +174,9 @@ pub struct JobState {
     /// asked about again until this draft is finished. It outlives the window.
     settled: bool,
     /// The rects somebody drew before putting the check off.
-    drawn: Option<Vec<(usize, autocrop::Rect)>>,
+    drawn: Option<ParkedCrop>,
     pub cfg: Option<vr::Config>,
+    source_ms: f64,
     pub opts: Opts,
     pub began: Option<Instant>,
     /// How long the goblins have worked on it, up to `began`.
@@ -365,7 +394,11 @@ struct Note {
     #[serde(default)]
     kept: Option<String>,
     #[serde(default)]
-    drawn: Option<Vec<(usize, autocrop::Rect)>>,
+    drawn: Option<ParkedCrop>,
+    #[serde(default)]
+    cfg: Option<vr::Config>,
+    #[serde(default)]
+    source_ms: f64,
     desk: Desk,
 }
 
@@ -650,6 +683,7 @@ impl Engine {
                 settled: false,
                 drawn: None,
                 cfg: None,
+                source_ms: 0.,
                 opts,
                 began: None,
                 took_s: 0.0,
@@ -757,7 +791,10 @@ impl Engine {
         for j in self.jobs().iter().filter(|j| Some(j.id) != but) {
             let mut st = j.st.lock().unwrap();
             if but.is_none() {
-                st.drawn = None;
+                if let Err(e) = self.automatic(&mut st) {
+                    eprintln!("{e:#}");
+                    continue;
+                }
             }
             if st.phase == Phase::NeedsCrop {
                 self.settle(&mut st);
@@ -781,7 +818,10 @@ impl Engine {
         let (j, b) = (self.job(id)?, self.bundle()?);
         let held = j.script.held.try_lock().ok()?;
         let d = held.as_ref()?;
-        let plan = autocrop::read_drafted(&d.cache_dir)?;
+        let mut plan = autocrop::read_drafted(&d.cache_dir)?;
+        if plan.0.shots.active.is_empty() {
+            plan.0.prepare(&autocrop::shot_frames(&d.cuts_ms, b.manifest.grid_fps), vec![]);
+        }
         Some(cropedit::Ask {
             name: j.name.clone(),
             video: d.norm.clone()?,
@@ -793,23 +833,86 @@ impl Engine {
         })
     }
 
-    /// Draft a finished one again, through another crop.
-    pub fn recrop(&self, id: u64, ask: &cropedit::Ask, plan: &autocrop::Plan) -> Result<()> {
-        let Some(b) = self.bundle() else { return Ok(()) };
-        autocrop::write_cached(&ask.dir, &b.manifest, plan, ask.gamma)?;
-        if let Some(j) = self.job(id) {
-            let mut st = j.st.lock().unwrap();
-            // it was aimed when it was first drafted
-            (st.opts.autocrop, st.opts.vr, st.unchecked) = (true, false, false);
-            // and this is the answer
-            st.settled = true;
-            drop(st);
-            // the style it was given since comes along; points set by hand were
-            // set on the script that goes
-            let mut desk = j.script.desk.lock().unwrap();
-            desk.base = super::desk::Take { edits: Default::default(), ..desk.take.clone() };
+    pub fn edited(&self, j: &Job) -> bool {
+        !j.script.desk.lock().unwrap().take.edits.is_empty()
+            || crate::keep::edited(&script_dst(&self.0.cli, &j.video))
+    }
+
+    /// The finished view is edited as a copy. Cancel leaves the sidecar,
+    /// queue, draft and previous render untouched.
+    pub fn view_of(&self, j: &Job) -> Option<vr::Clip> {
+        let st = j.st.lock().unwrap();
+        let cfg = st.cfg.clone().filter(|c| !c.skip)?;
+        #[cfg(feature = "ui-lab")]
+        if super::lab::has("vr") {
+            return Some(vr::Clip { cfg, ..super::lab::clip(j.id as usize) });
         }
-        self.retry(id, true);
+        let dur_ms = if st.source_ms > 0. { st.source_ms } else {
+            crate::ffmpeg::duration_ms(&j.video).ok()?
+        };
+        let sidecar = vr::sidecar_path(&self.0.root, &j.video).ok()?;
+        Some(vr::Clip {
+            name: j.name.clone(), src: j.video.clone(), sidecar, cfg, dur_ms, src_w: 0, src_h: 0,
+        })
+    }
+
+    pub fn fps(&self) -> f64 {
+        self.bundle().map_or(30., |b| b.manifest.grid_fps)
+    }
+
+    pub fn manual_crop(&self, j: &Job) -> bool {
+        let st = j.st.lock().unwrap();
+        if !st.opts.autocrop { return false; }
+        let (Some(print), Some(c)) = (&st.print, &st.cfg) else { return false };
+        let dir = self.0.root.join(format!("{print}-{}", c.key(self.fps())));
+        autocrop::read_drafted(&dir).is_some_and(|(p, _)| p.manual)
+    }
+
+    fn protect(&self, j: &Job, b: &Bundle) -> Result<()> {
+        j.script.protect(b, &script_dst(&self.0.cli, &j.video))
+    }
+
+    fn redraft(&self, j: &Job) {
+        let mut desk = j.script.desk.lock().unwrap();
+        desk.base = super::desk::Take { edits: Default::default(), ..desk.take.clone() };
+        drop(desk);
+        self.retry(j.id, true);
+    }
+
+    pub fn reaim(&self, j: &Job, clip: &vr::Clip) -> Result<bool> {
+        let fps = self.fps();
+        let changed = j.st.lock().unwrap().cfg.as_ref().is_none_or(|old| old.key(fps) != clip.cfg.key(fps));
+        if changed {
+            let b = self.bundle().ok_or_else(|| anyhow::anyhow!("the model is still loading"))?;
+            self.protect(j, &b)?;
+        }
+        vr::save(&clip.sidecar, &clip.cfg)?;
+        let mut st = j.st.lock().unwrap();
+        st.cfg = Some(clip.cfg.clone());
+        if changed {
+            st.opts.vr = false;
+            st.settled = false;
+            st.drawn = None;
+            st.crop = None;
+        }
+        drop(st);
+        if changed { self.redraft(j); } else { self.touch(); }
+        Ok(changed)
+    }
+
+    /// Draft a finished one again, through another crop.
+    pub fn recrop(&self, id: u64, ask: &cropedit::Ask, plan: &autocrop::Plan, redraft: bool) -> Result<()> {
+        let Some(j) = self.job(id) else { return Ok(()) };
+        let b = self.bundle().ok_or_else(|| anyhow::anyhow!("the model is still loading"))?;
+        if redraft { self.protect(&j, &b)?; }
+        autocrop::write_cached(&ask.dir, &b.manifest, plan, ask.gamma)?;
+        if !redraft { return Ok(()); }
+        {
+            let mut st = j.st.lock().unwrap();
+            (st.opts.autocrop, st.opts.vr, st.unchecked) = (true, false, false);
+            st.settled = true;
+        }
+        self.redraft(&j);
         Ok(())
     }
 
@@ -844,6 +947,9 @@ impl Engine {
         if let Some(j) = self.job(id) {
             let mut st = j.st.lock().unwrap();
             if st.phase == Phase::NeedsAim {
+                st.source_ms = clip.dur_ms;
+                st.dur_ms = spanned(&clip.cfg, clip.dur_ms);
+                st.opts.vr = false;
                 (st.cfg, st.aim) = (Some(clip.cfg), None);
                 st.phase = Phase::Waiting;
                 self.end_rest();
@@ -856,7 +962,10 @@ impl Engine {
     pub fn put_off(&self, id: u64, plan: autocrop::Plan) {
         if let Some(j) = self.job(id) {
             let mut st = j.st.lock().unwrap();
-            st.drawn = Some(plan.segs.clone());
+            let Some(ask) = &st.crop else { return };
+            st.drawn = Some(ParkedCrop::Current {
+                dir: ask.dir.clone(), segs: plan.segs.clone(), shots: plan.shots.clone(), manual: plan.manual,
+            });
             if let Some(a) = &mut st.crop {
                 a.plan = plan;
             }
@@ -879,11 +988,29 @@ impl Engine {
         true
     }
 
+    fn automatic(&self, st: &mut JobState) -> Result<()> {
+        if let Some(ask) = &mut st.crop {
+            if ask.plan.manual {
+                let mut p = ask.plan.clone();
+                p.reset();
+                if let Some(b) = self.bundle() {
+                    autocrop::write_cached(&ask.dir, &b.manifest, &p, ask.gamma)?;
+                }
+                ask.plan = p;
+            }
+        }
+        st.drawn = None;
+        Ok(())
+    }
+
     /// The crop is settled: remembered where the draft looks for it, and the
     /// video goes back in line.
     pub fn cropped(&self, id: u64, answer: cropedit::Answer) -> Result<()> {
         let (Some(j), Some(b)) = (self.job(id), self.bundle()) else { return Ok(()) };
         let mut st = j.st.lock().unwrap();
+        if matches!(answer, cropedit::Answer::Keep) {
+            self.automatic(&mut st)?;
+        }
         if let (Some(ask), cropedit::Answer::Edited(plan)) = (&st.crop, &answer) {
             autocrop::write_cached(&ask.dir, &b.manifest, plan, ask.gamma)?;
         }
@@ -1242,6 +1369,8 @@ impl Engine {
                     unchecked: st.unchecked,
                     kept: st.kept.clone(),
                     drawn: st.drawn.clone(),
+                    cfg: st.cfg.clone(),
+                    source_ms: st.source_ms,
                     desk: j.script.desk.lock().unwrap().clone(),
                 }
             })
@@ -1278,6 +1407,13 @@ impl Engine {
                 st.made = n.made || named.is_some() || n.took_s > 0.0;
                 st.print = n.print.or_else(|| named.map(str::to_string));
                 (st.kept, st.drawn) = (n.kept, n.drawn);
+                st.source_ms = n.source_ms;
+                st.cfg = n.cfg;
+                if phase == Phase::Ready && st.cfg.is_none() && !self.0.cli.no_vr {
+                    st.cfg = st.print.as_ref().and_then(|id| {
+                        vr::load(&self.0.root.join("vr").join(format!("{id}.json")))
+                    }).filter(|c| c.answered());
+                }
                 st.batch = u64::from(!phase.over());
                 st.failure = n.error.map(|(stage, causes)| errlog::Failure {
                     what: j.name.clone(),
@@ -1365,6 +1501,7 @@ impl Engine {
                 let mut st = next.st.lock().unwrap();
                 // it may have been stopped while the probe ran
                 if st.phase == Phase::Checking {
+                    st.source_ms = long;
                     st.dur_ms = found.2.as_ref().map_or(long, |c: &vr::Config| spanned(c, long));
                     (st.phase, st.aim, st.cfg) = found;
                 }
@@ -1701,8 +1838,8 @@ impl StageSink for Watch {
         let mut st = self.job.st.lock().unwrap();
         let mut ask = ask.clone();
         // drawn before it was put off, in this session or an earlier one
-        let drawn = st.drawn.clone().map(|segs| autocrop::Plan { segs, manual: true, ..ask.plan.clone() });
-        let drawn = drawn.filter(|p| p.is_runnable());
+        let drawn = st.drawn.as_ref().and_then(|p| p.restore(&ask));
+        if drawn.is_none() { st.drawn = None; }
         if !st.opts.crop_edit {
             return Some(Ok(drawn.map_or(cropedit::Answer::Keep, cropedit::Answer::Edited)));
         }
@@ -1786,6 +1923,7 @@ mod tests {
     fn a_crop_that_was_put_off_is_not_lost() {
         let (own, mine) = (vec![(0, (0.1, 0.1, 0.7, 0.7))], vec![(0, (0.2, 0.2, 0.7, 0.7))]);
         let plan = |segs: &Vec<_>, manual| autocrop::Plan {
+            shots: Default::default(),
             segs: segs.clone(), auto: own.clone(), manual, grid: 24, escape_share: 0.0, placed: 0,
         };
         let ask = cropedit::Ask {
@@ -1815,6 +1953,58 @@ mod tests {
         // the automatic crop, asked for by name
         e.trust(None);
         assert!(matches!(w.crop(&ask), Some(Ok(cropedit::Answer::Keep))));
+    }
+
+    #[cfg(feature = "ui-lab")]
+    #[test]
+    fn parked_shots_survive_restart_timeout_and_reset_only_on_request() {
+        let (e, root) = with_files("parked-shots", &["test.mp4"]);
+        let j = e.jobs()[0].clone();
+        let b = Arc::new(Bundle::lab());
+        let mut plan = autocrop::Plan {
+            shots: Default::default(), auto: vec![(0, autocrop::IDENTITY)],
+            segs: vec![(0, autocrop::IDENTITY)], manual: false,
+            grid: b.manifest.grid, escape_share: 0., placed: 0,
+        };
+        plan.prepare(&[90, 180], vec![180]);
+        let ask = cropedit::Ask {
+            name: "test".into(), video: j.video.clone(), plan: plan.clone(),
+            dur_ms: 10000., fps: 30., dir: root.clone(), gamma: 1.,
+        };
+        {
+            let mut st = j.st.lock().unwrap();
+            st.opts.crop_edit = true;
+            st.phase = Phase::NeedsCrop;
+            st.crop = Some(ask.clone());
+        }
+        let mut editor = cropedit::Editor::new(&plan);
+        editor.join(1);
+        editor.split(181);
+        let cropedit::Answer::Edited(edited) = editor.finish() else { panic!() };
+        e.put_off(j.id, edited);
+        e.record();
+        let back = Engine::idle(Cli::parse_from(["goblinscript"]), root.clone(), style::Params::default());
+        back.recall();
+        *back.0.goblin.lock().unwrap() = Goblin::Up(b);
+        let j = back.jobs()[0].clone();
+        let watch = Watch { job: j.clone(), engine: back.clone() };
+        let other = cropedit::Ask { dir: root.join("other-render"), ..ask.clone() };
+        assert!(j.st.lock().unwrap().drawn.as_ref().unwrap().restore(&other).is_none());
+        assert!(matches!(watch.crop(&ask), Some(Ok(cropedit::Answer::Park))));
+        set(&back, 0, Phase::NeedsCrop, 0.51);
+        *back.0.touched.lock().unwrap() = Instant::now().checked_sub(AWAY + Duration::from_secs(1)).unwrap();
+        assert!(back.answer_one(&back.jobs()));
+        let saved = autocrop::read_drafted(&root).unwrap().0;
+        assert_eq!(saved.shots.active, [0, 180, 181]);
+        assert_eq!(saved.shots.locked, [180]);
+        assert_eq!(saved.key(), plan.key());
+        let mut st = j.st.lock().unwrap();
+        st.crop = Some(cropedit::Ask { plan: saved, ..ask });
+        back.automatic(&mut st).unwrap();
+        let reset = autocrop::read_drafted(&root).unwrap().0;
+        assert_eq!(reset.shots.active, [0, 90, 180]);
+        assert!(!reset.manual);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A crop is put to a person once for every draft, also when it is in the

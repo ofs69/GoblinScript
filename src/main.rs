@@ -1157,6 +1157,16 @@ fn write_styled(
     p: &style::Params,
     edits: &style::Edits,
 ) -> Result<()> {
+    crate::cache::replace(path, &styled_bytes(s, man, p, edits)?)
+        .with_context(|| format!("could not write {}", path.display()))
+}
+
+fn styled_bytes(
+    s: &Styled,
+    man: &bundle::Manifest,
+    p: &style::Params,
+    edits: &style::Edits,
+) -> Result<Vec<u8>> {
     let script = Funscript {
         version: "1.0",
         inverted: false,
@@ -1173,8 +1183,7 @@ fn write_styled(
         },
         actions: &s.actions,
     };
-    std::fs::write(path, serde_json::to_vec(&script)?)
-        .with_context(|| format!("could not write {}", path.display()))
+    Ok(serde_json::to_vec(&script)?)
 }
 
 /// Compose + shape, and the author's pins over the result: the styled list
@@ -1528,6 +1537,7 @@ fn vr_prep(
     cli: &Cli,
     videos: &[PathBuf],
     cache_root: &Path,
+    fps: f64,
 ) -> Result<VrMap> {
     let mut map = VrMap::new();
     if cli.no_vr {
@@ -1563,7 +1573,7 @@ fn vr_prep(
     }
     // Everything already answered for: reuse in silence. `--vr` reopens the
     // aim anyway -- that is what asking for it means.
-    let unanswered = clips.iter().filter(|c| !c.cfg.touched).count();
+    let unanswered = clips.iter().filter(|c| !c.cfg.answered()).count();
     if unanswered == 0 && !cli.vr {
         for c in clips {
             map.insert(c.src.clone(), c.cfg);
@@ -1579,7 +1589,7 @@ fn vr_prep(
             style(t!("console.vr.nodisplay", n = unanswered)).fg(con(th.muted))
         );
         // the ones aimed before keep their aim; the rest are drafted flat
-        map.extend(clips.into_iter().filter(|c| c.cfg.touched).map(|c| (c.src.clone(), c.cfg)));
+        map.extend(clips.into_iter().filter(|c| c.cfg.answered()).map(|c| (c.src.clone(), c.cfg)));
         return Ok(map);
     }
     if !cli.vr && !ask {
@@ -1618,7 +1628,8 @@ fn vr_prep(
         style("[ VR ]").fg(con(th.accent)).bold(),
         style(t!("console.vr.hint")).fg(con(th.muted))
     );
-    for c in gui::aim(clips)? {
+    for c in gui::aim(clips, fps)? {
+        anyhow::ensure!(c.cfg.answered(), "waiting for the VR view");
         map.insert(c.src.clone(), c.cfg);
     }
     Ok(map)
@@ -1658,7 +1669,7 @@ fn vr_need(video: &Path, cache_root: &Path, marked: bool, force: bool) -> (f64, 
             c.touched = false;
             (c, true, None)
         }
-        (Some(c), _) => (c, false, None),
+        (Some(c), _) => { let fresh = c.pending; (c, fresh, None) },
         (None, Some(d)) => (d.cfg, true, Some(d.why)),
         (None, None) if force || marked => (vr::Config::default(), true, None),
         (None, None) => return (dur_ms, None),
@@ -1783,7 +1794,7 @@ fn draft(
         viz::clear();
     }
 
-    let cache = Cache::open(cache_root, video, vr_cfg)?;
+    let cache = Cache::open(cache_root, video, vr_cfg, man.grid_fps)?;
 
     // 1. normalize -- the encode spec every clip the model has seen went
     // through, at the clip's crop-capable height: ONE ffmpeg pass and ONE
@@ -1928,6 +1939,15 @@ fn draft(
         }
     };
 
+    // Detector output stays untouched in cuts.json. Match camera jumps only
+    // here, before any manual splits, then keep the same clock through styling.
+    let mut jumps = vr_cfg.map(|v| v.jumps(man.grid_fps)).unwrap_or_default();
+    let in_range = |f: &usize| *f as f64 / man.grid_fps * 1000.0 < dur_ms;
+    jumps.retain(in_range);
+    let mut starts = boundaries::combine(&autocrop::shot_frames(&cuts, man.grid_fps), &jumps);
+    starts.retain(in_range);
+    let mut cuts = boundaries::times(&starts, man.grid_fps);
+
     // 2.5 auto-crop (on by default) -- the mask net's attention picks one rect per
     // shot; the crop is applied inside the encode DECODE (SegmentedDecoder),
     // so the frame clock is untouched by construction. The probe is cached
@@ -1944,7 +1964,7 @@ fn draft(
     let plan = if want_crop && (mask.is_some() || cli.autocrop) {
         autocrop::require_mask(&mask)?;
         let mut probed = false;
-        let p = match autocrop::read_cached(&cache.dir, man, gamma) {
+        let mut p = match autocrop::read_cached(&cache.dir, man, gamma) {
             Some(p) => {
                 live.done("console.stage.autocrop", &autocrop::stage_line(&p, true));
                 p
@@ -1980,7 +2000,7 @@ fn draft(
                     photo.as_deref(),
                     &pb,
                 )?;
-                autocrop::write_cached(&cache.dir, man, &p, gamma)?;
+
                 let s = t.elapsed().as_secs_f64();
                 live.done(
                     "console.stage.autocrop",
@@ -1991,6 +2011,11 @@ fn draft(
                 p
             }
         };
+        let upgrade = p.shots.active.is_empty();
+        p.prepare(&starts, jumps);
+        if probed || upgrade {
+            autocrop::write_cached(&cache.dir, man, &p, gamma)?;
+        }
         // 2.6 the crop check (on by default for an audience): the one stage a
         // person is asked to judge, placed where judging it is free. Nothing
         // downstream of the probe has run yet, so a corrected rect costs the
@@ -2015,6 +2040,7 @@ fn draft(
             }
             None => p,
         };
+        cuts = boundaries::times(&p.shots.active, man.grid_fps);
         // An identity plan is the uncropped decode under a different NAME: the
         // pixels match frame for frame, but carrying it in the cache key would
         // invalidate every latent tree drafted before the crop became the
@@ -2803,7 +2829,7 @@ fn real_main() -> Result<()> {
         // the source frames, and there are none until the file is here
         resolve_links(&mut cli)?;
         let cache_root = cli.cache.clone().unwrap_or_else(|| PathBuf::from("cache"));
-        let vrs = vr_prep(&cli, &cli.videos.clone(), &cache_root)?;
+        let vrs = vr_prep(&cli, &cli.videos.clone(), &cache_root, 30.)?;
         for v in &cli.videos {
             match vrs.get(v) {
                 Some(c) if c.skip => println!("{}: not VR (skipped)", nice(v)),
@@ -2881,7 +2907,7 @@ fn real_main() -> Result<()> {
     // every VR question is asked and answered -- see `vr_prep`. A flat batch
     // does nothing there but one ffprobe per video.
     resolve_links(&mut cli)?;
-    let vrs = vr_prep(&cli, &cli.videos, &cache_root)?;
+    let vrs = vr_prep(&cli, &cli.videos, &cache_root, b.manifest.grid_fps)?;
 
     cancel::listen_for_interrupts()?;
 

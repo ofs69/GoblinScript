@@ -257,6 +257,7 @@ impl Bench {
     }
 
     fn wish(&self, write: bool) {
+        if write { self.script().desk.lock().unwrap().pending = true; }
         self.styler.ask(Wish { idx: self.idx, script: self.script().clone(), write, trial: self.trial.clone() });
     }
 

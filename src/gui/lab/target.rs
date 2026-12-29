@@ -70,7 +70,7 @@ impl Target {
         if has("standalone") && has("aim") {
             let clips = vec![clip(1), clip(2)];
             return shell(w, cx, move || {
-                Ok(format!("clips-{}", super::super::aim(clips)?.len()))
+                Ok(format!("clips-{}", super::super::aim(clips, 30.)?.len()))
             });
         }
         if has("standalone") && has("crop") {
@@ -268,6 +268,12 @@ impl Target {
                 Some((bar[0] + bar[2]).min(b.get("done")?[0]) - (shape[0] + shape[2]))
             });
             v["crop"]["shape_gap"] = json!(gap);
+            v["crop"]["one_row"] = json!(BOUNDS.with_borrow(|b| {
+                let play = b.get("play")?;
+                let y = play[1] + play[3] / 2.;
+                Some(["split", "undo", "loop", "goblin", "shape"].iter()
+                    .all(|id| b.get(*id).is_some_and(|r| (r[1] + r[3] / 2. - y).abs() <= 1.)))
+            }));
         }
         if v["place"] == "aim" {
             let fits = BOUNDS.with_borrow(|b| {
@@ -282,6 +288,11 @@ impl Target {
                 )
             });
             v["aim"]["warning_fits"] = json!(fits);
+            v["aim"]["one_row"] = json!(BOUNDS.with_borrow(|b| {
+                let y = b.get("burst")?[1];
+                Some(["split", "join", "undo", "in", "out", "clear", "proof"].iter()
+                    .all(|id| b.get(*id).is_some_and(|r| (r[1] - y).abs() < 1.)))
+            }));
         }
         v
     }

@@ -219,6 +219,16 @@ pub fn crop(i: usize) -> cropedit::Ask {
     if has("single") {
         segs.truncate(1);
     }
+    let mut shots = crate::autocrop::Shots::default();
+    if has("locked") {
+        shots.active = vec![0,120,240];
+        shots.automatic = shots.active.clone();
+        shots.locked = vec![120];
+    }
+    if has("hundreds") {
+        shots.active = (0..360).collect();
+        shots.automatic = shots.active.clone();
+    }
     cropedit::Ask {
         name: format!("Calibration {i}"),
         video: dir.join(if has("missing") {
@@ -227,6 +237,7 @@ pub fn crop(i: usize) -> cropedit::Ask {
             "grid.mp4"
         }),
         plan: crate::autocrop::Plan {
+            shots,
             auto: segs.clone(),
             segs,
             manual: false,

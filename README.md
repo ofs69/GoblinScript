@@ -82,21 +82,37 @@ that wrote it.
 **H**, or the eye at the top of the window, hides the pictures of your videos on
 every screen until you press it again. Everything goes on working behind it.
 
-Before the goblins draft, the queue asks you to check the part of the picture
-they are about to watch. Drag the frame onto the action if they picked the
-wrong part; what you draw is kept for that video. In a batch they find the crop
-of every video first, so you answer all of it in one go and can leave. A video
-that was drafted before starts from the crop it had. If you do not come, they go
-ahead with their own crops after five minutes, and **Change the crop** in the
-queue corrects one later. Clear **Let me check each crop** (or pass
-`--no-crop-edit`) and they do not ask at all.
+**Crop** opens on every detected shot. Drag the rectangle to move it or a
+corner to resize it. **Aim** starts a VR video with one view. Drag the picture
+or click the panorama to aim. Direction, roll and zoom apply to the selected
+shot. The lens, projection, eye layout and trim apply to the whole video.
 
-A VR video asks you to point the view at the action once; flat video asks for
-nothing. English and Chinese ship with the app, and any `languages/*.json` you
-translate shows up under **Settings**. Existing scripts are never overwritten
-unless you ask for it, and then one you made or changed by hand is kept beside
-the new one as `.funscript.bak`; take the `.bak` off its name to have it back.
+On either screen, seek and press **C** to split. Both shots start with the
+same framing. **Delete** joins the selected shot to the previous one and
+keeps the earlier framing. **Ctrl+Z** undoes a change. **Up** and **Down**
+move between shots. Split snaps to a nearby mark within a quarter second.
+For an exact split, step a frame first with **Left** or **Right** in Crop,
+or **,** or **.** in Aim.
+
+Every boundary in Crop tells the generator about a cut. Joining a detected
+cut leaves a faint mark where you can split to bring it back. In Aim a split
+only adds a cut when the view changes. Join those changes in Aim.
+
+In a batch, the queue finds each crop first so you can review them together.
+**Decide later** keeps unfinished work. After five minutes away the queue
+can continue with a waiting crop as you left it. Clear **Let me check each
+crop** or pass `--no-crop-edit` to skip review. On a finished video, **Change
+the crop** and **Change the view** let you revise the framing. **Cancel**
+leaves the draft alone. A new VR render starts with fresh crops. Returning
+to the same render restores its crops while its working files are available.
+
+GoblinScript only replaces an existing script when you ask. If you edited
+it by hand, a copy stays beside it with a `.funscript.bak` extension. Remove
+the `.bak` suffix to restore it. The new draft keeps your style settings.
 The video file itself is never touched.
+
+English and Chinese ship with the app. Translations in `languages/*.json`
+appear under **Settings**.
 
 A draft needs working files, about 4 GB for an hour of video. They stay while
 the video is in the queue, so that its script opens at once, and are deleted

@@ -102,7 +102,7 @@ impl Prefetch {
         if slot.is_some() {
             return;
         }
-        let cache = match Cache::open(cache_root, video, vr) {
+        let cache = match Cache::open(cache_root, video, vr, man.grid_fps) {
             Ok(c) => c,
             Err(_) => return,
         };

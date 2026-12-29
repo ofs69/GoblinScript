@@ -135,7 +135,7 @@ case("files.scroll.card", "storage.lots", "click:menu root.menu=true", "click:fi
      why="Scroll outside the inner list, retain its category and close by pointer.")
 
 for mode, kind, event in [("cli", "bench", "key:pagedown bench.idx=1"), ("api", "bench", "key:p bench.pins#1 calls@moved"),
-                          ("cli", "crop", "key:d crop.hand=true"), ("cli", "aim", "key:down aim.idx=1")]:
+                          ("cli", "crop", "key:d crop.hand=true"), ("cli", "aim", "key:pagedown aim.idx=1")]:
     response = {"cli.bench": "accepted-2", "api.bench": "returned", "cli.aim": "clips-2",
                 "cli.crop": "edited"}[mode + "." + kind]
     cancel = "keep" if kind == "crop" else response

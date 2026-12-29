@@ -63,6 +63,9 @@ impl Engine {
             };
             let mut desk = Desk::new(style::Params::default(), "Atlas");
             desk.at_ms = 4000.;
+            if has("edited") {
+                desk.take.edits.cuts.push(1200);
+            }
             if has("versus") || has("trial") {
                 desk.rival = super::desk::Rival::Model("Birch".into());
             }
@@ -99,6 +102,15 @@ impl Engine {
                 }
                 NeedsAim => s.aim = Some(lab::clip(i)),
                 Ready => {
+                    if has("vr") { s.cfg = Some(vr::Config { touched: true, ..Default::default() }); }
+                    if let Some(c) = s.cfg.as_ref().filter(|_| has("edited")) {
+                        let b = engine.bundle().unwrap();
+                        let dir = engine.root().join(format!("{:016x}-{}", i+1, c.key(engine.fps())));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let mut plan = lab::crop(i).plan;
+                        plan.manual = true;
+                        autocrop::write_cached(&dir, &b.manifest, &plan, 1.).unwrap();
+                    }
                     s.took_s = 5.0;
                     s.actions = 49;
                     s.done = 1.;

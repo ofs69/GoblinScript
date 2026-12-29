@@ -147,6 +147,16 @@ fn act<S: Screen>(
     }
 }
 
+/// Finished drafts keep Cancel next to the confirmation, leaving room
+/// for both the crop and backup notices above it.
+fn draft_actions<S: Screen>(sk: &Skin, cx: &Context<S>, finished: bool, label: &'static str) -> gpui::Div {
+    div().flex().flex_none().items_center().gap(px(GAP))
+        .children(finished.then(|| sk.quiet("later", (skin::Icon::Back, t!("common.cancel")))
+            .ml(px(-GAP)).on_click(act(cx, "later"))))
+        .child(div().flex_1().min_w_0().child(sk.main("done", (skin::Icon::Check, label), Tone::Go)
+            .on_click(act(cx, "done"))))
+}
+
 /// What a control does, and the key that does it as well.
 fn hint<S: Screen>(id: &str, words: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let words = words.into();
@@ -230,7 +240,7 @@ fn frame<S: Screen>(s: &S, sk: &Skin, cx: &mut Context<S>, body: impl IntoElemen
             }
             if let Some(id) = skin::find(S::CMDS, &skin::stroke(e)) {
                 // keys that change something wait for the finger to come up
-                if e.is_held && matches!(id, "play" | "start" | "done" | "rest" | "next" | "onward" | "swap" | "back" | "stop" | "notvr") {
+                if e.is_held && matches!(id, "split" | "join" | "play" | "start" | "done" | "rest" | "next" | "onward" | "swap" | "back" | "stop" | "notvr") {
                     return cx.stop_propagation();
                 }
                 s.run(id, window, cx);
@@ -485,11 +495,11 @@ pub fn crop(a: cropedit::Ask) -> Result<cropedit::Answer> {
 }
 
 /// Aim every clip. One that was never touched comes back the way it went in.
-pub fn aim(clips: Vec<vr::Clip>) -> Result<Vec<vr::Clip>> {
+pub fn aim(clips: Vec<vr::Clip>, fps: f64) -> Result<Vec<vr::Clip>> {
     ask(
         "GoblinScript".to_string(),
         true,
-        move |window, cx| aim::AimView::new(clips, window, cx),
+        move |window, cx| aim::AimView::new(clips, fps, window, cx),
         |e| !matches!(e, aim::Aimed::One(_)),
         |v: &mut aim::AimView, window| {
             v.leave(window);
@@ -551,9 +561,8 @@ struct Root {
     bench: Option<Entity<bench::Bench>>,
     /// The jobs the bench holds, in its own order.
     on_bench: Vec<u64>,
-    /// Waiting for a script from an earlier session to be read back, for the
-    /// editor or (`true`) for its crop to be changed.
-    opening: Option<(u64, bool)>,
+    /// Where to return after rebuilding the tracks of a saved script.
+    opening: Option<(u64, Place)>,
     /// The video whose crop somebody wants to change and waits for in the queue.
     wanted: Option<u64>,
     crop: Option<Entity<crop::Crop>>,
@@ -869,7 +878,7 @@ impl Root {
         let gone = j.script.held.try_lock().is_ok_and(|h| h.is_none());
         if gone {
             self.engine.reopen(id);
-            self.opening = Some((id, false));
+            self.opening = Some((id, Place::Bench));
             self.toast = None;
             return cx.notify();
         }
@@ -900,10 +909,50 @@ impl Root {
     }
 
     fn open_aim(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(clip) = self.engine.job(id).and_then(|j| j.st.lock().unwrap().aim.clone()) else { return };
-        let v = cx.new(|cx| aim::AimView::new(vec![clip], window, cx));
+        let Some(j) = self.engine.job(id) else { return };
+        let finished = j.phase() == Phase::Ready;
+        // A pending save recalled from the queue needs the original tracks.
+        // Ordinary re-aims, including marker-only changes, can open immediately.
+        if finished && j.script.desk.lock().unwrap().pending
+            && j.script.held.try_lock().is_ok_and(|held| held.is_none())
+        {
+            self.engine.reopen(id);
+            self.opening = Some((id, Place::Aim(id)));
+            return cx.notify();
+        }
+        let clip = if finished {
+            self.engine.view_of(&j)
+        } else {
+            j.st.lock().unwrap().aim.clone()
+        };
+        let Some(clip) = clip else { return };
+        let v = cx.new(|cx| aim::AimView::new(vec![clip], self.engine.fps(), window, cx));
+        v.update(cx, |v, _| {
+            if finished {
+                v.again = Some(v.clips[0].cfg.clone());
+                v.fresh = self.engine.manual_crop(&j);
+                v.backup = self.engine.edited(&j);
+            }
+        });
         cx.subscribe_in(&v, window, move |r: &mut Root, v, e: &aim::Aimed, window, cx| match e {
-            aim::Aimed::One(c) => r.engine.aimed(id, (**c).clone()),
+            aim::Aimed::One(c) => {
+                if !finished { r.engine.aimed(id, (**c).clone()); }
+            }
+            other if finished => {
+                if matches!(other, aim::Aimed::All) {
+                    match r.engine.reaim(&j, &v.read(cx).clips[0]) {
+                        Ok(true) => r.close_old_bench(id, window, cx),
+                        Ok(false) => {}
+                        Err(e) => {
+                            r.say(format!("{e:#}"));
+                            return cx.notify();
+                        }
+                    }
+                }
+                v.update(cx, |v, _| v.leave(window));
+                r.aim = None;
+                r.go(Place::Board, window, cx);
+            }
             other => {
                 // what was aimed so far is kept, answered or not
                 if matches!(other, aim::Aimed::Later) {
@@ -921,11 +970,21 @@ impl Root {
         self.go(Place::Aim(id), window, cx);
     }
 
+    fn close_old_bench(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = self.bench.take_if(|_| self.on_bench.contains(&id)) {
+            b.update(cx, |b, _| b.leave(window));
+        }
+    }
+
     fn open_crop(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ask) = self.engine.job(id).and_then(|j| j.st.lock().unwrap().crop.clone()) else { return };
         let v = cx.new(|cx| crop::Crop::new(ask, window, cx));
         let others = self.engine.crops_ahead(id);
-        v.update(cx, |v, _| v.others = others);
+        let engine = self.engine.clone();
+        v.update(cx, |v, _| {
+            v.others = others;
+            v.checkpoint = Some(Box::new(move |plan| engine.put_off(id, plan)));
+        });
         cx.subscribe_in(&v, window, move |r: &mut Root, v, e: &crop::Cropped, window, cx| {
             let answer = v.read(cx).answer();
             v.update(cx, |v, _| v.leave(window));
@@ -960,7 +1019,7 @@ impl Root {
         }
         if j.script.held.try_lock().is_ok_and(|h| h.is_none()) {
             self.engine.reopen(id);
-            (self.opening, self.toast) = (Some((id, true)), None);
+            (self.opening, self.toast) = (Some((id, Place::Crop(id))), None);
             return cx.notify();
         }
         let Some(ask) = self.engine.crop_of(id) else {
@@ -969,20 +1028,22 @@ impl Root {
         };
         let was = ask.clone();
         let v = cx.new(|cx| crop::Crop::new(ask, window, cx));
-        v.update(cx, |v, _| v.again = true);
+        v.update(cx, |v, _| {
+            v.again = true;
+            v.backup = self.engine.edited(&j);
+        });
         cx.subscribe_in(&v, window, move |r: &mut Root, v, e: &crop::Cropped, window, cx| {
             let (answer, changed) = (v.read(cx).answer(), v.read(cx).changed());
+            if let (crop::Cropped::Done, cropedit::Answer::Edited(p), true) = (e, answer, changed) {
+                let redraft = v.read(cx).redraft();
+                if let Err(e) = r.engine.recrop(id, &was, &p, redraft) {
+                    r.say(format!("{e:#}"));
+                    return cx.notify();
+                }
+                if redraft { r.close_old_bench(id, window, cx); }
+            }
             v.update(cx, |v, _| v.leave(window));
             r.crop = None;
-            if let (crop::Cropped::Done, cropedit::Answer::Edited(p), true) = (e, answer, changed) {
-                // the editor would go on showing the script that is replaced
-                if let Some(b) = r.bench.take_if(|_| r.on_bench.contains(&id)) {
-                    b.update(cx, |b, _| b.leave(window));
-                }
-                if let Err(e) = r.engine.recrop(id, &was, &p) {
-                    r.say(format!("{e:#}"));
-                }
-            }
             r.go(Place::Board, window, cx);
         })
         .detach();
@@ -1032,11 +1093,15 @@ impl Root {
             self.leaving = false;
             cx.notify();
         }
-        if let Some((id, crop)) = self.opening {
+        if let Some((id, destination)) = self.opening {
             match self.engine.job(id).map(|j| (j.phase(), j.script.held.try_lock().is_ok_and(|h| h.is_none()))) {
                 Some((Phase::Ready, false)) => {
                     self.opening = None;
-                    if crop { self.open_recrop(id, window, cx) } else { self.open_bench(id, window, cx) }
+                    match destination {
+                        Place::Aim(_) => self.open_aim(id, window, cx),
+                        Place::Crop(_) => self.open_recrop(id, window, cx),
+                        _ => self.open_bench(id, window, cx),
+                    }
                 }
                 Some((Phase::Waiting | Phase::Working | Phase::Ready, _)) => {}
                 _ => {

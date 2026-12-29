@@ -1,9 +1,4 @@
-//! Aiming a VR clip: one flat viewport on the action, for the whole video.
-//!
-//! The big picture is the draft's own view, projected here from the eye frame,
-//! so it turns under the hand. The panorama beside it shows where on the whole
-//! recording that is, and the film strip shows the same aim across the video:
-//! one direction has to hold the action from the first minute to the last.
+//! Aim the projected view for each shot on the source timeline.
 
 use super::Measured;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,7 +35,7 @@ pub enum Aimed {
 /// A picture somebody waits for.
 enum Ask {
     Eye { clip: Clip, t: f64 },
-    Burst { clip: Clip, t: f64 },
+    Burst { clip: Clip, t: f64, n: usize },
     Proof { eye: Eye, cfg: Config },
 }
 
@@ -93,7 +88,7 @@ impl Lanes {
             self.busy.store(true, Ordering::Relaxed);
             let got = match ask {
                 Ask::Eye { clip, t } => vr::eyes(&clip, t, 1, 1.0, vr::EYE_W, &wanted).map(|mut e| Got::Eye(e.remove(0))),
-                Ask::Burst { clip, t } => vr::eyes(&clip, t, vr::BURST_N, vr::BURST_FPS, vr::BURST_W, &wanted).map(Got::Burst),
+                Ask::Burst { clip, t, n } => vr::eyes(&clip, t, n, vr::BURST_FPS, vr::BURST_W, &wanted).map(Got::Burst),
                 Ask::Proof { eye, cfg } => vr::reference(&eye, &cfg, VIEW.0, VIEW.1, &wanted).map(Got::Proof),
             };
             self.busy.store(false, Ordering::Relaxed);
@@ -154,7 +149,12 @@ pub struct AimView {
     /// The view has to be projected again.
     stale: bool,
     grab: Option<Grab>,
-    past: Vec<Config>,
+    past: Vec<(f64, Config)>,
+    stepped: bool,
+    fps: f64,
+    pub again: Option<Config>,
+    pub backup: bool,
+    pub fresh: bool,
     said: Option<(SharedString, bool)>,
     ask: mpsc::Sender<(u64, Ask)>,
     ask_film: mpsc::Sender<(u64, Clip)>,
@@ -186,8 +186,14 @@ const CMDS: &[Cmd] = &[
     cmd("clear", &["u"], "aim.rangeclear"),
     cmd("proof", &["v"], "aim.ab.button"),
     cmd("undo", &["ctrl-z"], "bench.key.undo"),
-    cmd("clip-", &["up", "pageup"], "aim.key.clip"),
-    cmd("clip+", &["down", "pagedown"], ""),
+    cmd("frame-", &[","], "crop.key.frame"),
+    cmd("frame+", &["."], ""),
+    cmd("shot-", &["up"], "crop.key.shot"),
+    cmd("shot+", &["down"], ""),
+    cmd("split", &["c"], "shot.split"),
+    cmd("join", &["delete"], "shot.join"),
+    cmd("clip-", &["pageup"], "aim.key.clip"),
+    cmd("clip+", &["pagedown"], ""),
     cmd("notvr", &["k"], "aim.notvr"),
     cmd("done", &["enter"], "aim.done"),
     cmd("later", &["escape"], "crop.later"),
@@ -203,7 +209,7 @@ const NUMS: &[Field] = &[
 ];
 
 impl AimView {
-    pub fn new(clips: Vec<Clip>, window: &mut Window, cx: &mut Context<Self>) -> AimView {
+    pub fn new(clips: Vec<Clip>, fps: f64, window: &mut Window, cx: &mut Context<Self>) -> AimView {
         let (ask, looks) = mpsc::channel();
         let (ask_film, films) = mpsc::channel();
         let lanes: Arc<Lanes> = Arc::default();
@@ -230,6 +236,11 @@ impl AimView {
             stale: false,
             grab: None,
             past: Vec::new(),
+            stepped: false,
+            fps,
+            again: None,
+            backup: false,
+            fresh: false,
             said: None,
             ask,
             ask_film,
@@ -254,11 +265,53 @@ impl AimView {
         self.clip().cfg.range(self.clip().dur_ms)
     }
 
+    fn selected(&self) -> Config {
+        let cfg = &self.clip().cfg;
+        cfg.at(cfg.sample_time(self.t, self.fps))
+    }
+
+    fn stretch(&self) -> Option<(f64, f64)> {
+        let (a, z) = self.range();
+        if self.t < a || self.t >= z { return None; }
+        let cfg = &self.clip().cfg;
+        let i = cfg.index(cfg.sample_time(self.t, self.fps));
+        let start = if i == 0 { a } else { a.max(cfg.shots[i-1].at_ms) };
+        let end = cfg.shots.get(i).map_or(z, |s| s.at_ms.min(z));
+        Some((start, end))
+    }
+
+    fn split_time(&self) -> Option<f64> {
+        let (start, _) = self.stretch()?;
+        let (a, z) = self.range();
+        let frame = |ms: f64| ((ms - a) * self.fps / 1000.).round() as usize;
+        let here = frame(self.t);
+        if here == frame(start) || here >= frame(z) { return None; }
+        let marks = self.clip().cfg.shots.iter().filter(|s| s.at_ms > a && s.at_ms < z).map(|s| frame(s.at_ms));
+        let target = crate::boundaries::snap(here, marks, self.fps, self.stepped);
+        let t = self.clip().cfg.shots.iter().find(|s| frame(s.at_ms) == target)
+            .map_or(a + target as f64 / self.fps * 1000., |s| s.at_ms);
+        (t > a && t < z).then_some(t)
+    }
+
+    fn navigate(&mut self, next: bool) {
+        let (a, z) = self.range();
+        let cfg = &self.clip().cfg;
+        let i = cfg.index(cfg.sample_time(self.t, self.fps));
+        let to = if next {
+            if self.t < a { a } else { cfg.shots.get(i).map_or(z, |s| s.at_ms) }
+        } else {
+            i.checked_sub(2).map_or(a, |k| cfg.shots[k].at_ms.max(a))
+        };
+        if to < z { self.seek(to); }
+    }
+
     fn open(&mut self, idx: usize, window: &mut Window) {
         self.idx = idx;
         self.leave(window);
         (self.eye, self.round, self.grab) = (None, None, None);
         self.past.clear();
+        self.stepped = false;
+        self.proving = false;
         // a third of the way in: past the titles, and not yet the credits
         let (a, z) = self.range();
         self.t = a + (z - a) * 0.33;
@@ -292,7 +345,8 @@ impl AimView {
         (self.said, self.asking, self.proving, self.stale) = (None, None, false, true);
     }
     fn fetch_eye(&mut self) {
-        let ask = Ask::Eye { clip: self.clip().clone(), t: self.t };
+        let t = self.clip().cfg.frame_time(self.t, self.fps);
+        let ask = Ask::Eye { clip: self.clip().clone(), t };
         self.look(Kind::Eye, ask);
     }
     fn fetch_film(&mut self) {
@@ -342,21 +396,27 @@ impl AimView {
         }
     }
 
-    /// Change the aim. It is saved with the change: an aim is never something
-    /// that has to be remembered to be kept.
     fn change(&mut self, step: bool, f: impl FnOnce(&mut Config)) {
+        // Sliders and drags keep their original shot even if a key moves the playhead.
+        let t = if step { self.t } else { self.past.last().map_or(self.t, |p| p.0) };
+        let t = self.clip().cfg.sample_time(t, self.fps);
+        self.modify(step, |cfg| cfg.edit(t, |c| {
+            f(c);
+            c.aim.yaw = (vr::wrap180(c.aim.yaw) * 1000.0).round() / 1000.0;
+            c.aim.pitch = (c.aim.pitch.clamp(-90.0, 90.0) * 1000.0).round() / 1000.0;
+        }));
+    }
+
+    fn modify(&mut self, step: bool, f: impl FnOnce(&mut Config)) {
         let was = self.clip().cfg.clone();
+        if self.past.len() >= 200 { self.past.remove(0); }
         let relaid = was.layout.clone();
         let c = &mut self.clips[self.idx].cfg;
         f(c);
-        if *c == was {
-            return;
-        }
-        (c.touched, c.skip) = (true, false);
-        c.aim.yaw = (vr::wrap180(c.aim.yaw) * 1000.0).round() / 1000.0;
-        c.aim.pitch = (c.aim.pitch.clamp(-90.0, 90.0) * 1000.0).round() / 1000.0;
+        if *c == was { return; }
+        (c.touched, c.skip, c.pending) = (true, false, true);
         if step {
-            self.past.push(was);
+            self.past.push((self.t, was));
         }
         // ffmpeg's picture is of the aim before this one
         if self.proving {
@@ -373,11 +433,17 @@ impl AimView {
         }
     }
 
-    fn keep(&mut self) {
+    fn keep(&mut self) -> bool {
+        if self.again.is_some() { return true; }
+        if !self.clips[self.idx].cfg.touched {
+            self.clips[self.idx].cfg.pending = true;
+        }
         let c = self.clip();
         if let Err(e) = vr::save(&c.sidecar, &c.cfg) {
             self.said = Some((format!("{e:#}").into(), true));
+            return false;
         }
+        true
     }
 
     fn turn(&mut self, yaw: f64, pitch: f64) {
@@ -388,7 +454,8 @@ impl AimView {
     }
 
     fn seek(&mut self, t: f64) {
-        self.t = t.clamp(0.0, (self.clip().dur_ms - 50.0).max(0.0));
+        self.stepped = false;
+        self.t = t.clamp(0.0, (self.clip().dur_ms - 1000. / self.fps).max(0.0));
         self.proving = false;
         self.fetch_eye();
     }
@@ -399,13 +466,18 @@ impl AimView {
         if z - a < vr::MIN_RANGE_MS {
             self.said = Some((t!("aim.st.rangeorder").into(), true));
         } else {
-            self.change(true, |c| c.range_ms = Some([a, z]));
+            self.modify(true, |c| c.range_ms = Some([a, z]));
+            self.seek(self.t);
             self.fetch_film();
         }
     }
 
     fn answered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.keep();
+        self.clips[self.idx].cfg.pending = false;
+        if !self.keep() {
+            self.clips[self.idx].cfg.pending = true;
+            return;
+        }
         cx.emit(Aimed::One(Box::new(self.clip().clone())));
         if self.idx + 1 < self.clips.len() {
             self.open(self.idx + 1, window);
@@ -418,9 +490,9 @@ impl AimView {
         let at_box = player::fit(b, VIEW.0 as f32 / VIEW.1 as f32);
         match t {
             Touch::Down { at, .. } => {
-                let c = self.clip().cfg.clone();
+                let c = self.selected();
                 self.grab = Some(Grab::View { yaw: c.aim.yaw, pitch: c.aim.pitch, x: at.x, y: at.y });
-                self.past.push(c);
+                self.past.push((self.t, self.clip().cfg.clone()));
             }
             Touch::Drag { at, .. } => {
                 let Some(Grab::View { yaw, pitch, x, y }) = self.grab else { return };
@@ -444,7 +516,7 @@ impl AimView {
     fn let_go(&mut self) {
         self.grab = None;
         // a press that changed nothing is nothing to undo
-        if self.past.last() == Some(&self.clip().cfg) {
+        if self.past.last().map(|p| &p.1) == Some(&self.clip().cfg) {
             self.past.pop();
         } else {
             self.keep();
@@ -457,11 +529,11 @@ impl AimView {
         let at = match t {
             Touch::Down { at, .. } => {
                 self.grab = Some(Grab::Pano);
-                self.past.push(self.clip().cfg.clone());
+                self.past.push((self.t, self.clip().cfg.clone()));
                 at
             }
             Touch::Drag { at, .. } if self.grab == Some(Grab::Pano) => at,
-            Touch::Up if self.grab == Some(Grab::Pano) => return self.let_go(),
+            Touch::Up if self.grab == Some(Grab::Pano) => { self.let_go(); cx.notify(); return; }
             _ => return,
         };
         let (u, v) = frac(at_box, at);
@@ -505,7 +577,7 @@ impl AimView {
                 });
             }
             Touch::Down { at, .. } if groove(b).contains(&at) => {
-                self.past.push(self.clip().cfg.clone());
+                self.past.push((self.t, self.clip().cfg.clone()));
                 self.grab = Some(Grab::Num(name));
                 self.change(false, |c| set(c, to(at)));
             }
@@ -517,7 +589,7 @@ impl AimView {
     }
 
     fn redraw(&mut self, window: &mut Window) {
-        let cfg = self.clip().cfg.clone();
+        let cfg = self.selected();
         let live = self.round.filter(|_| !self.burst.is_empty()).map(|t| {
             let i = (t.elapsed().as_secs_f64() * vr::BURST_FPS) as usize % self.burst.len();
             &self.burst[i]
@@ -531,7 +603,11 @@ impl AimView {
         self.view.put(picture(img, VIEW.0, VIEW.1), window);
         if self.stale {
             self.cells.resize_with(FILM, Slot::default);
-            for (cell, eye) in self.cells.iter_mut().zip(&self.film) {
+            let (a, z) = self.range();
+            let timeline = &self.clips[self.idx].cfg;
+            for (i, (cell, eye)) in self.cells.iter_mut().zip(&self.film).enumerate() {
+                let ms = a + (z - a) * (i as f64 + 0.5) / FILM as f64;
+                let cfg = timeline.at(timeline.sample_time(ms, self.fps));
                 let img = eye.iter().flatten().next().map(|e| projector::project(&cfg, &e.px, e.w, e.h, CELL.0, CELL.1));
                 cell.put(img.and_then(|i| picture(i, CELL.0, CELL.1)), window);
             }
@@ -553,11 +629,33 @@ impl Screen for AimView {
                     (self.said, self.stale) = (None, true);
                 } else if self.asking == Some(Kind::Burst) {
                     self.never_mind();
-                } else if self.eye.is_some() {
-                    let ask = Ask::Burst { clip: self.clip().clone(), t: self.t };
+                } else if self.eye.is_some() && self.stretch().is_some() {
+                    let t = self.clip().cfg.frame_time(self.t, self.fps);
+                    let (_, end) = self.stretch().unwrap();
+                    let n = ((end - t) * vr::BURST_FPS / 1000. + 1e-6).floor() as usize;
+                    let ask = Ask::Burst { clip: self.clip().clone(), t, n: n.clamp(1, vr::BURST_N) };
                     self.look(Kind::Burst, ask);
                     self.proving = false;
                     self.said = Some((t!("aim.st.burstfetch").into(), false));
+                }
+            }
+            "frame-" | "frame+" => {
+                let a = self.range().0;
+                let frame = ((self.t - a) * self.fps / 1000.).round() + if id == "frame+" { 1. } else { -1. };
+                self.seek(a + frame * 1000. / self.fps);
+                self.stepped = true;
+            }
+            "shot-" | "shot+" => self.navigate(id == "shot+"),
+            "split" => {
+                if let Some(t) = self.split_time() {
+                    self.seek(t);
+                    self.modify(true, |c| c.split(t));
+                }
+            }
+            "join" => {
+                if let Some((start, _)) = self.stretch().filter(|s| s.0 > self.range().0) {
+                    self.modify(true, |c| c.join(start));
+                    self.seek(start);
                 }
             }
             "sec-" => self.seek(self.t - 1000.0),
@@ -573,14 +671,15 @@ impl Screen for AimView {
             "in" => self.mark(true),
             "out" => self.mark(false),
             "clear" => {
-                self.change(true, |c| c.range_ms = None);
+                self.modify(true, |c| c.range_ms = None);
+                self.seek(self.t);
                 self.fetch_film();
             }
             "proof" => {
                 if self.proving {
                     self.never_mind();
                 } else if let Some(eye) = self.eye.clone().filter(|_| self.asking != Some(Kind::Eye)) {
-                    let ask = Ask::Proof { eye, cfg: self.clip().cfg.clone() };
+                    let ask = Ask::Proof { eye, cfg: self.selected() };
                     self.look(Kind::Proof, ask);
                     self.proving = true;
                     self.said = Some((t!("aim.st.abrendering").into(), false));
@@ -588,7 +687,7 @@ impl Screen for AimView {
                 }
             }
             "undo" => {
-                if let Some(c) = self.past.pop() {
+                if let Some((t, c)) = self.past.pop() {
                     let now = &self.clip().cfg;
                     let relaid = c.layout != now.layout;
                     let refilm = relaid || c.range_ms != now.range_ms;
@@ -598,9 +697,7 @@ impl Screen for AimView {
                         self.never_mind();
                     }
                     self.stale = true;
-                    if relaid {
-                        self.fetch_eye();
-                    }
+                    self.seek(t);
                     if refilm {
                         self.fetch_film();
                     }
@@ -609,7 +706,7 @@ impl Screen for AimView {
             }
             "clip-" if self.idx > 0 => self.open(self.idx - 1, window),
             "clip+" if self.idx + 1 < self.clips.len() => self.open(self.idx + 1, window),
-            "notvr" => {
+            "notvr" if self.again.is_none() => {
                 let c = &mut self.clips[self.idx].cfg;
                 (c.skip, c.touched) = (true, true);
                 self.answered(window, cx);
@@ -619,7 +716,11 @@ impl Screen for AimView {
                 (c.skip, c.touched) = (false, true);
                 self.answered(window, cx);
             }
-            "later" => cx.emit(Aimed::Later),
+            "later" => {
+                if self.again.is_some() || self.keep() {
+                    cx.emit(Aimed::Later);
+                }
+            }
             _ => {}
         }
     }
@@ -632,7 +733,7 @@ impl Render for AimView {
         if self.round.is_some() {
             window.request_animation_frame();
         }
-        let cfg = self.clip().cfg.clone();
+        let cfg = self.selected();
         let me = cx.entity();
         let proof = self.proving && self.proof.0.is_some();
         let img = if proof { self.proof.0.clone() } else { self.view.0.clone() };
@@ -674,6 +775,8 @@ impl Render for AimView {
             }
         };
         let ((a, z), dur, t, sk2) = (self.range(), self.clip().dur_ms.max(1.0), self.t, sk.clone());
+        let marks: Vec<_> = self.clip().cfg.shots.iter().map(|s| s.at_ms).filter(|&m| m > a && m < z).collect();
+        let stretch = self.stretch();
         let bar = move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
             let x = |t: f64| b.origin.x + b.size.width * (t / dur) as f32;
             let mut q = |x: Pixels, w: Pixels, c: Rgba| {
@@ -681,6 +784,10 @@ impl Render for AimView {
             };
             q(b.origin.x, b.size.width, sk2.shade);
             q(x(a), x(z) - x(a), fade(sk2.hi_dim, 0.7));
+            if let Some((start, end)) = stretch {
+                q(x(start), x(end) - x(start), fade(sk2.hi_bright, 0.25));
+            }
+            for &m in &marks { q(x(m), px(1.), sk2.hi_bright); }
             q(x(t) - px(1.0), px(3.0), sk2.hi_bright);
         };
 
@@ -782,15 +889,24 @@ impl Render for AimView {
                     .child(sk.sign("clip+", Mark::Right, Tone::Plain).on_click(act(cx, "clip+")).tooltip(hint::<Self>("clip+", t!("aim.nextclip"))))
             })
             .child(sk.bold(sk.text(self.clip().name.clone())).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(stretch.map(|(start,end)| sk.number(format!("{} – {}", clock(start, 2), clock(end, 2)))))
             .child(sk.label(t!("aim.angles", yaw = format!("{:.1}", cfg.aim.yaw), pitch = format!("{:.1}", cfg.aim.pitch))).text_color(sk.ink_soft));
         let toggle = |on| if on { Tone::On } else { Tone::Plain };
-        let mut row = div().flex().flex_none().items_center().gap(px(GAP)).px(px(PAD)).h(px(BAR))
-            .child(sk.digits(clock(self.t, 1), 20.0))
-            .child(sk.button("burst", (Icon::Play, t!("aim.burst")), toggle(self.round.is_some() || self.asking == Some(Kind::Burst))).on_click(act(cx, "burst")).tooltip(hint::<Self>("burst", t!("aim.burst.title"))))
-            .child(sk.sign("in", Icon::Start, Tone::Plain).on_click(act(cx, "in")).tooltip(hint::<Self>("in", t!("aim.rangein"))))
-            .child(sk.sign("out", Icon::End, Tone::Plain).on_click(act(cx, "out")).tooltip(hint::<Self>("out", t!("aim.rangeout"))));
+        let split = self.split_time().is_some();
+        let mut row = div().flex().flex_wrap().flex_none().items_center().gap_x(px(5.)).gap_y(px(4.)).px(px(PAD))
+            .py(px((BAR - CTL) / 2.)).min_h(px(BAR))
+            .child(sk.digits(clock(self.t, 2), 20.0))
+            .child(sk.button("burst", (Icon::Play, t!("aim.burst")), if stretch.is_none() { Tone::Off } else { toggle(self.round.is_some() || self.asking == Some(Kind::Burst)) }).on_click(act(cx, "burst")).tooltip(hint::<Self>("burst", t!("aim.burst.title"))))
+            .child(sk.sign("split", Icon::Split, if split { Tone::Plain } else { Tone::Off }).w(px(32.))
+                .when(split, |d| d.on_click(act(cx, "split"))).tooltip(hint::<Self>("split", t!("shot.split"))))
+            .children(stretch.filter(|s| s.0 > a).map(|_| sk.sign("join", Icon::Join, Tone::Plain).w(px(32.))
+                .on_click(act(cx, "join")).tooltip(hint::<Self>("join", t!("shot.join")))))
+            .children((!self.past.is_empty()).then(|| sk.sign("undo", Icon::Undo, Tone::Plain).w(px(32.))
+                .on_click(act(cx, "undo")).tooltip(hint::<Self>("undo", t!("bench.key.undo")))))
+            .child(sk.sign("in", Icon::Start, Tone::Plain).w(px(32.)).on_click(act(cx, "in")).tooltip(hint::<Self>("in", t!("aim.rangein"))))
+            .child(sk.sign("out", Icon::End, Tone::Plain).w(px(32.)).on_click(act(cx, "out")).tooltip(hint::<Self>("out", t!("aim.rangeout"))));
         if cfg.range_ms.is_some() {
-            row = row.child(sk.sign("clear", Icon::Whole, Tone::Plain).on_click(act(cx, "clear")).tooltip(hint::<Self>("clear", t!("aim.rangeclear"))));
+            row = row.child(sk.sign("clear", Icon::Whole, Tone::Plain).w(px(32.)).on_click(act(cx, "clear")).tooltip(hint::<Self>("clear", t!("aim.rangeclear"))));
         }
         row = row
             .child(sk.button("proof", (Icon::Eye, t!("aim.ab.button")), toggle(self.proving)).on_click(act(cx, "proof")).tooltip(hint::<Self>("proof", t!("aim.ab.button.title"))));
@@ -803,6 +919,7 @@ impl Render for AimView {
             sk.prose(t!("aim.pastedge", pct = format!("{:.0}", past * 100.0)))
                 .measured("past-edge").text_color(sk.warn).flex_none().mx(px(PAD)).mb(px(GAP))
         });
+        let changed = self.again.as_ref().is_some_and(|was| was.key(self.fps) != self.clip().cfg.key(self.fps));
         let body = div().flex().size_full()
             .child(
                 div().flex().flex_col().flex_1().min_w_0()
@@ -825,11 +942,18 @@ impl Render for AimView {
                         .child(surface("panorama", &me, false, pano, |v, t, b, _, cx| v.on_pano(t, b, cx)).size_full()))
                     .child(rack)
                     .children(cfg.aspect_warning().map(|w| sk.prose(w).text_color(sk.warn)))
-                    .child(sk.quiet("notvr", (Icon::Screen, t!("aim.notvr"))).ml(px(-GAP)).self_start().on_click(act(cx, "notvr")).tooltip(hint::<Self>("notvr", t!("aim.notvr.title"))))
-                    .child(
-                        sk.main("done", (Icon::Check, t!("aim.done")), Tone::Go)
-                            .on_click(act(cx, "done")),
-                    ),
+                    .children((changed && (self.fresh || self.backup)).then(|| {
+                        div().flex().flex_col().flex_none()
+                            .children(self.fresh.then(|| sk.prose(t!("shot.fresh")).text_color(sk.warn)))
+                            .children(self.backup.then(|| sk.prose(t!("shot.backup")).text_color(sk.warn)))
+                    }))
+                    .children(self.again.is_none().then(|| {
+                        div().flex().flex_wrap().flex_none().mx(px(-GAP)).justify_between()
+                            .child(sk.quiet("notvr", (Icon::Screen, t!("aim.notvr")))
+                                .on_click(act(cx, "notvr")).tooltip(hint::<Self>("notvr", t!("aim.notvr.title"))))
+                            .child(sk.quiet("later", (Icon::Clock, t!("crop.later"))).on_click(act(cx, "later")))
+                    }))
+                    .child(super::draft_actions(&sk, cx, self.again.is_some(), t!("aim.done"))),
             );
         frame(self, &sk, cx, body)
     }

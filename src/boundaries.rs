@@ -132,6 +132,33 @@ pub fn find_cuts(
     Ok(detect_cuts(&preds, man.grid_fps, t))
 }
 
+/// Keep the camera frame on a match. Reserve exact matches before consuming
+/// neighbours so one detection can never hide a second camera switch.
+pub fn combine(detected: &[usize], jumps: &[usize]) -> Vec<usize> {
+    use std::collections::BTreeSet;
+    let mut unmatched: BTreeSet<_> = detected.iter().copied().collect();
+    let remaining: Vec<_> = jumps.iter().copied().filter(|j| !unmatched.remove(j)).collect();
+    for j in remaining {
+        if !unmatched.remove(&j.saturating_sub(1)) {
+            unmatched.remove(&(j + 1));
+        }
+    }
+    unmatched.extend(jumps);
+    unmatched.remove(&0);
+    unmatched.into_iter().collect()
+}
+
+pub fn times(frames: &[usize], fps: f64) -> Vec<f64> {
+    frames.iter().filter(|&&f| f > 0).map(|&f| f as f64 / fps * 1000.0).collect()
+}
+
+/// Only a seek gets a magnet. A frame step always means that exact frame.
+pub fn snap(frame: usize, marks: impl Iterator<Item = usize>, fps: f64, stepped: bool) -> usize {
+    if stepped { return frame; }
+    marks.filter(|&m| m > 0 && frame.abs_diff(m) as f64 <= fps * 0.25)
+        .min_by_key(|&m| (frame.abs_diff(m), m)).unwrap_or(frame)
+}
+
 /// Cut times (ms) -> the latent rows they land on, ascending and deduplicated.
 ///
 /// `row_ms` is the clip's row clock (`Manifest::row_ms`), passed in rather
@@ -193,6 +220,19 @@ pub fn shot_edges(cuts_ms: &[f64], n_rows: usize, row_ms: impl Fn(usize) -> f64)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_detections_match_a_camera_cut() {
+        for f in [599, 600, 601] {
+            assert_eq!(super::combine(&[f], &[600]), [600]);
+        }
+        assert_eq!(super::combine(&[598, 602], &[600]), [598, 600, 602]);
+        assert_eq!(super::combine(&[601], &[600, 602]), [600, 602]);
+        assert_eq!(super::combine(&[599, 600, 601], &[600]), [599, 600, 601]);
+        assert_eq!(super::combine(&[600, 602], &[599, 600]), [599, 600, 602]);
+        assert_eq!(super::snap(593, [600].into_iter(), 30., false), 600);
+        assert_eq!(super::snap(599, [600].into_iter(), 30., true), 599);
+    }
+
     use super::*;
 
     /// The shipped grid's row clock: 30 fps frames, tubelet stride 2, so row

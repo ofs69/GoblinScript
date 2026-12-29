@@ -9,21 +9,21 @@ def crop(name, *sequence, fixture="crop", **kw):
 crop("layout", "click:play crop.play=false", "click:shot+ crop.shot=1", "click:shot- crop.shot=0",
      "click:shape crop.shape=false crop.shape_gap>0", "click:goblin crop.goblin=true crop.shape_gap>0",
      start="crop.shape_gap>0", rows=ALL)
-crop("playback", "wait:500 crop.frame=15", "wait:1500 crop.frame=60", "wait:2000 crop.frame=0",
-     "click:loop crop.loop=false", "wait:4100 crop.shot=1")
-crop("next.loop", "click:shot+ crop.shot=1 crop.frame=120", "wait:1000 crop.shot=1 crop.frame=150",
+crop("playback", "wait:500 crop.frame=15", "wait:1500 crop.frame=60",
+     "wait:2000 crop.frame=120 crop.shot=1", start="crop.loop=false")
+crop("next.loop", "click:loop crop.loop=true", "click:shot+ crop.shot=1 crop.frame=120", "wait:1000 crop.shot=1 crop.frame=150",
      "wait:3000 crop.shot=1 crop.frame=120 crop.play=true crop.loop=true", "click:shot- crop.shot=0 crop.frame=0",
-     start="crop.play=true crop.loop=true")
-crop("row.loop", "click:1 crop.shot=1 crop.frame=120", start="crop.play=true crop.loop=true")
-crop("last.loop", "click:2 crop.shot=2 crop.frame=240", "wait:3900 crop.frame=357 crop.play=true",
+     start="crop.play=true crop.loop=false")
+crop("row.loop", "click:loop crop.loop=true", "click:1 crop.shot=1 crop.frame=120", start="crop.play=true crop.loop=false")
+crop("last.loop", "click:loop crop.loop=true", "click:2 crop.shot=2 crop.frame=240", "wait:3900 crop.frame=357 crop.play=true",
      "wait:66 crop.frame=240 crop.shot=2 crop.play=true", "wait:500 crop.frame=255 crop.play=true",
-     "wait:3500 crop.frame=240 crop.shot=2 crop.play=true", start="crop.play=true crop.loop=true")
-crop("last.stop", "click:loop crop.loop=false", "click:2 crop.shot=2 crop.frame=240 crop.play=true",
+     "wait:3500 crop.frame=240 crop.shot=2 crop.play=true", start="crop.play=true crop.loop=false")
+crop("last.stop", "click:2 crop.shot=2 crop.frame=240 crop.play=true",
      "wait:4000 crop.frame=359 crop.play=false", "click:loop crop.frame=359 crop.loop=true crop.play=false",
      "wait:500 crop.frame=359 crop.play=false")
-crop("seek.loop", "press:scrub:.34 crop.shot=1 crop.frame=122", "drag:scrub:.255 crop.shot=0 crop.frame=91",
+crop("seek.loop", "click:loop crop.loop=true", "press:scrub:.34 crop.shot=1 crop.frame=122", "drag:scrub:.255 crop.shot=0 crop.frame=91",
      "release:scrub:.255 crop.drag=false", "key:shift-right crop.shot=1 crop.frame=121 crop.play=true",
-     "key:shift-left crop.shot=0 crop.frame=91 crop.play=true", start="crop.play=true crop.loop=true")
+     "key:shift-left crop.shot=0 crop.frame=91 crop.play=true", start="crop.play=true crop.loop=false")
 crop("jump", "click:loop", "click:1 crop.shot=1", "click:2 crop.shot=2", "click:0 crop.shot=0",
      "click:shot- crop.shot=0", "key:down:3 crop.shot=2")
 crop("step", "key:space", "key:alt-down crop.shot=1", "key:left crop.frame=119 crop.shot=0",
@@ -112,7 +112,7 @@ aim("proof", "click:proof aim.proof=true", "click:proof aim.proof=false", "hover
     "click:proof", "key:left aim.proof=false")
 aim("switch", "click:burst", "click:proof aim.burst=false aim.proof=true", "click:burst aim.proof=false aim.burst=true")
 aim("scrub", "press:scrub:.25 aim.t=3000 aim.drag=true", "drag:scrub:.5 aim.t=6000",
-    "drag:scrub:1.2 aim.t=12000", "release:scrub:1.2 aim.t=11950 aim.drag=false",
+    "drag:scrub:1.2 aim.t=12000", "release:scrub:1.2 aim.t>11960 aim.drag=false",
     "press:scrub:.5", "drag:scrub:-.2 aim.t=0", "release:scrub:-.2 aim.drag=false aim.t=0")
 aim("turn", "press:viewport aim.drag=true", "drag:viewport:.6:.65 aim.yaw<0 aim.pitch>",
     "drag:viewport:1.12:3.5 aim.pitch=90", "release:viewport:1.12:3.5 aim.drag=false aim.past=1",
@@ -136,7 +136,7 @@ for name, lo, hi, default in [("hfov", 10, 150, 90), ("vfov", 10, 150, "null"), 
         f"click:{name}:.9 {p}={default} aim.drag=false aim.past%", f"press:{name}:.01 {p}={lo} aim.drag=true",
         f"drag:{name}:.3 {p}>{lo} {p}<{hi}", f"drag:{name}:1.15 {p}={hi}",
         f"release:{name}:1.15 {p}={hi} aim.drag=false", f"double:{name}:.9 {p}={default}")
-aim("focus", "key:tab:5 aim.focus=false", "key:right aim.config.layout=tb", "key:tab", "key:right aim.config.projection=fisheye",
+aim("focus", "key:tab:6 aim.focus=false", "key:right aim.config.layout=tb", "key:tab", "key:right aim.config.projection=fisheye",
     "key:tab", "key:right aim.hfov=91", "key:left aim.hfov=90", "key:tab", "key:right aim.vfov^",
     "key:tab", "key:right aim.roll=1", "key:tab", "key:left aim.lens=179", "key:escape aim.focus=true")
 aim("clips", "click:clip- aim.idx=0", "key:w", "click:clip+ aim.idx=1 aim.past=0", "click:clip+ aim.idx=1",
@@ -155,7 +155,7 @@ aim("scroll.rack", "click:proj-1 aim.config.projection=fisheye aim.lens=180",
     "click:proj-0 aim.config.projection=hequirect",
     rows=MINIMUM,
     why="Reach the fisheye lens below the fold, edit and reset it, then return to the first projection.")
-aim("scroll.focus", "key:tab:6 aim.focus=false",
+aim("scroll.focus", "key:tab:7 aim.focus=false",
     "key:right aim.config.projection=fisheye", "key:tab:3 aim.focus=false",
     "key:tab focus~", "key:left aim.lens=179", "wheel:rack:.8:.5:-400 aim.lens=179",
     "key:right aim.lens=180", "key:escape aim.focus=true",
@@ -165,3 +165,30 @@ aim("resize.warning", "resize:960x640 width=960 height=640", "press:viewport aim
     "drag:viewport:1.12:3.5 aim.pitch=90", "release:viewport:1.12:3.5 aim.pitch=90 aim.drag=false",
     "resize:1440x900 width=1440 height=900 aim.pitch=90",
     why="Check the extreme pitch warning at minimum English width and after restoring the desktop.")
+
+crop("edit-shots", "click:play", "click:scrub:.25 crop.frame=90", "click:split crop.shot=1 crop.rects#4 crop.play=false",
+     "key:d crop.x=0.22 crop.one_row=true", "key:delete crop.rects#3 crop.x=0.2", "key:ctrl-z crop.rects#4 crop.x=0.22",
+     "click:all crop.rects#4", "click:autoall crop.rects#3 crop.hand=false", "click:undo crop.rects#4", rows=ALL)
+crop("restore-cut", "click:1", "key:delete crop.rects#2", "click:later place=board", "click:1", "click:do place=crop crop.rects#2",
+     "click:scrub:.34", "key:c crop.shot=1 crop.frame=120 crop.x=0.2 crop.rects#3", "key:c crop.rects#3",
+     "click:auto crop.x=0.1", "click:join crop.rects#2", "click:autoall crop.rects#3 crop.rects.1.1.0=0.1")
+crop("exact", "click:play", "click:scrub:.34", "key:c crop.frame=120 crop.rects#3",
+     "key:right", "key:c crop.frame=121 crop.rects#4")
+crop("locked", "click:1", "key:delete crop.rects#3", "click:join crop.rects#3", fixture="crop.locked")
+crop("many-shots", "click:play", "click:scrub:.91 crop.shot>300 crop.rects#360",
+     "key:delete crop.rects#359", "key:ctrl-z crop.rects#360", fixture="crop.hundreds")
+crop("draw-across", "press:picture", "wait:4100 crop.shot=1", "drag:picture:.55:.55", "release:picture",
+     "click:play crop.rects.0.1.0>0.2 crop.rects.1.1.0=0.1", "key:ctrl-z crop.shot=0 crop.hand=false")
+
+aim("edit-shots", "click:in", "key:right", "key:c aim.shots=2", "key:d aim.yaw=2",
+    "key:right aim.one_row=true", "click:roll:.5 aim.roll>0", "key:= aim.hfov=85",
+    "key:up aim.yaw=0 aim.roll=0 aim.hfov=90", "key:down aim.yaw=2 aim.hfov=85",
+    "key:delete aim.shots=1 aim.yaw=0 aim.hfov=90", "click:undo aim.shots=2 aim.yaw=2", rows=ALL)
+aim("exact", "click:scrub:.25", "click:split aim.shots=2", "key:. aim.t>3000", "key:c aim.shots=3",
+    "key:, aim.t=3000", "key:delete aim.shots=2", "key:ctrl-z aim.shots=3")
+aim("hidden", "click:scrub:.25", "key:c aim.shots=2", "key:right", "key:i", "click:scrub:.1",
+    "key:c aim.shots=2", "click:clear", "key:down aim.t=3000", "click:join aim.shots=1")
+aim("later-shots", "key:c", "key:a", "click:later place=board", "click:do place=aim aim.shots=2 aim.config.pending=true",
+    "key:right aim.yaw=-2", "click:done queue.aim.pending=false")
+
+aim("short-loop", "click:scrub:.25", "key:c", "key:.", "key:c", "key:up", "click:burst aim.burst=true aim.burst_frames=1")

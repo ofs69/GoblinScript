@@ -109,8 +109,18 @@ fn is_whole(r: Rect) -> bool {
     r.2 >= 1.0 - 1e-6 && r.3 >= 1.0 - 1e-6
 }
 
+/// Active starts include frame zero. Automatic starts survive joins as
+/// faint markers. Camera switches are mandatory even after Reset all.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Shots {
+    pub active: Vec<usize>,
+    pub automatic: Vec<usize>,
+    pub locked: Vec<usize>,
+}
+
 #[derive(Clone)]
 pub struct Plan {
+    pub shots: Shots,
     /// (first frame, rect) per segment, consecutive equal rects merged.
     pub segs: Vec<(usize, Rect)>,
     /// The rects the PROBE decided, before any hand correction: what the crop
@@ -129,6 +139,31 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Old files stored only changes of rectangle. Recover their shot starts
+    /// from detection once, without resurrecting joins on later opens.
+    pub fn prepare(&mut self, starts: &[usize], locked: Vec<usize>) {
+        if self.shots.active.is_empty() || !self.manual {
+            let mut automatic = vec![0];
+            automatic.extend_from_slice(starts);
+            automatic.extend(self.auto.iter().map(|s| s.0));
+            automatic.sort_unstable();
+            automatic.dedup();
+            self.shots.active = automatic.clone();
+            self.shots.active.extend(self.segs.iter().map(|s| s.0));
+            self.shots.automatic = automatic;
+        }
+        self.shots.active.extend(&locked);
+        self.shots.active.sort_unstable();
+        self.shots.active.dedup();
+        self.shots.locked = locked;
+    }
+
+    pub fn reset(&mut self) {
+        self.segs.clone_from(&self.auto);
+        self.shots.active.clone_from(&self.shots.automatic);
+        self.manual = false;
+    }
+
     pub fn is_identity(&self) -> bool {
         self.segs.iter().all(|&(_, r)| is_whole(r))
     }
@@ -177,8 +212,16 @@ impl Plan {
     /// Checking here is what lets the cache heal: the plan is turned down, the
     /// probe runs again, and the corrected plan takes its place on disk.
     pub fn is_runnable(&self) -> bool {
+        let sorted = |frames: &[usize]| {
+            frames.first() == Some(&0) && frames.windows(2).all(|w| w[0] < w[1])
+        };
+        let shots = &self.shots;
         self.segs.first().map(|s| s.0) == Some(0)
             && self.segs.windows(2).all(|w| w[0].0 < w[1].0)
+            && (shots.active.is_empty() || (sorted(&shots.active) && sorted(&shots.automatic)
+                && self.segs.iter().all(|s| shots.active.binary_search(&s.0).is_ok())
+                && shots.locked.iter().all(|f| shots.active.binary_search(f).is_ok()
+                    && shots.automatic.binary_search(f).is_ok())))
     }
 
     /// A stable identity for the plan, part of the latent cache key: cached
@@ -238,7 +281,7 @@ struct RowVote {
 ///
 /// `boundaries::cut_rows` holds these rules on the ROW grid, for the model's
 /// own cut-flag channel. A shot plan needs them on the FRAME grid.
-fn shot_frames(cuts_ms: &[f64], fps: f64) -> Vec<usize> {
+pub fn shot_frames(cuts_ms: &[f64], fps: f64) -> Vec<usize> {
     let mut f: Vec<usize> = cuts_ms
         .iter()
         .filter(|c| c.is_finite())
@@ -496,6 +539,7 @@ pub fn probe(
     }
 
     Ok(Plan {
+        shots: Shots::default(),
         auto: segs.clone(),
         segs,
         manual: false,
@@ -516,7 +560,7 @@ fn bar_units(n_windows: usize, n_shots: usize, placing: bool) -> u64 {
 /// even-rounded for the codec. `None` for the identity rect, which is no
 /// filter at all. The one place fractions become pixels, so the plan the
 /// probe searches and the plan the decode applies cannot drift apart.
-fn crop_arg(rect: Rect, w: usize, h: usize) -> Option<String> {
+pub(crate) fn crop_arg(rect: Rect, w: usize, h: usize) -> Option<String> {
     let (x0, y0, rw, rh) = rect;
     if is_whole(rect) {
         return None;
@@ -938,6 +982,8 @@ fn recipe_id() -> String {
 /// new recipe, so both identities are keys.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PlanFile {
+    #[serde(default)]
+    shots: Shots,
     checkpoint: String,
     epoch: i64,
     basis_id: String,
@@ -960,6 +1006,7 @@ struct PlanFile {
 impl PlanFile {
     fn plan(self) -> Plan {
         Plan {
+            shots: self.shots,
             placed: 0,
             auto: if self.auto.is_empty() { self.segs.clone() } else { self.auto },
             segs: self.segs,
@@ -994,11 +1041,13 @@ pub fn read_cached(dir: &Path, man: &Manifest, gamma: f64) -> Option<Plan> {
 pub fn read_drafted(dir: &Path) -> Option<(Plan, f64)> {
     let p: PlanFile = serde_json::from_slice(&std::fs::read(dir.join("autocrop.json")).ok()?).ok()?;
     let gamma = p.gamma;
-    Some((p.plan(), gamma))
+    let plan = p.plan();
+    plan.is_runnable().then_some((plan, gamma))
 }
 
 pub fn write_cached(dir: &Path, man: &Manifest, plan: &Plan, gamma: f64) -> Result<()> {
     let f = PlanFile {
+        shots: plan.shots.clone(),
         checkpoint: man.checkpoint.clone(),
         epoch: man.epoch,
         basis_id: man.basis_id.clone(),
@@ -1010,7 +1059,7 @@ pub fn write_cached(dir: &Path, man: &Manifest, plan: &Plan, gamma: f64) -> Resu
         auto: plan.auto.clone(),
         manual: plan.manual,
     };
-    std::fs::write(dir.join("autocrop.json"), serde_json::to_vec_pretty(&f)?)
+    crate::cache::save_json(&dir.join("autocrop.json"), &f)
         .context("could not write the auto-crop plan")?;
     Ok(())
 }
@@ -1111,7 +1160,7 @@ mod tests {
     fn plan_of(starts: &[usize]) -> Plan {
         let segs: Vec<(usize, Rect)> =
             starts.iter().map(|&f| (f, (0.0, 0.0, 0.6667, 0.6667))).collect();
-        Plan { auto: segs.clone(), segs, manual: false, grid: 24, escape_share: 0.0, placed: 0 }
+        Plan { shots: Shots::default(), auto: segs.clone(), segs, manual: false, grid: 24, escape_share: 0.0, placed: 0 }
     }
 
     /// A cache written before the frame-0 rule existed must not be handed
@@ -1303,7 +1352,7 @@ mod tests {
     fn plan_segments_merge_and_map_to_even_pixels() {
         let segs = vec![(0, (4.0 / 24.0, 4.0 / 24.0, 14.0 / 24.0, 14.0 / 24.0)), (900, IDENTITY)];
         let plan =
-            Plan { auto: segs.clone(), segs, manual: false, grid: 24, placed: 0, escape_share: 0.0 };
+            Plan { shots: Shots::default(), auto: segs.clone(), segs, manual: false, grid: 24, placed: 0, escape_share: 0.0 };
         let segs = plan.segments(854, 480);
         assert_eq!(segs.len(), 2);
         let c = segs[0].1.as_ref().expect("cropped");
@@ -1325,6 +1374,7 @@ mod tests {
         assert!(serde_json::from_str::<PlanFile>(old).is_err());
 
         let stamped = PlanFile {
+            shots: Shots::default(),
             checkpoint: "c".into(),
             epoch: 1,
             basis_id: "b".into(),
@@ -1365,7 +1415,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let segs = vec![(0usize, (0.2, 0.1, 0.5, 0.5))];
         let plan =
-            Plan { auto: segs.clone(), segs, manual: true, grid: man.grid, escape_share: 0.0, placed: 0 };
+            Plan { shots: Shots::default(), auto: segs.clone(), segs, manual: true, grid: man.grid, escape_share: 0.0, placed: 0 };
         write_cached(&dir, &man, &plan, 1.0).unwrap();
         // the same run reads it back
         let back = read_cached(&dir, &man, 1.0).expect("a manual plan is its own key");
@@ -1386,7 +1436,7 @@ mod tests {
     fn view_is_fractions_on_the_video_clock() {
         let segs = vec![(0, (4.0 / 24.0, 4.0 / 24.0, 0.5, 0.5)), (900, IDENTITY)];
         let plan =
-            Plan { auto: segs.clone(), segs, manual: false, grid: 24, placed: 0, escape_share: 0.05 };
+            Plan { shots: Shots::default(), auto: segs.clone(), segs, manual: false, grid: 24, placed: 0, escape_share: 0.05 };
         let v = plan.view(30.0);
         assert_eq!(v.segs.len(), 2);
         assert_eq!(v.segs[0].t_ms, 0.0);

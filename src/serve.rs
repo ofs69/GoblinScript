@@ -739,7 +739,7 @@ fn work(
                     Some(false) => (false, true),
                     None => (false, false),
                 };
-                for_session(&b, &s).and_then(|bb| aim(&s, &cache_root).and_then(|cfg| {
+                for_session(&b, &s).and_then(|bb| aim(&s, &cache_root, bb.manifest.grid_fps).and_then(|cfg| {
                     let mut vrs = VrMap::new();
                     if let Some(c) = &cfg {
                         vrs.insert(s.video.clone(), c.clone());
@@ -804,7 +804,7 @@ fn work(
 /// The VR aim a session drafts under: the console's own decision
 /// (`vr_need`), with the client's word in place of `--vr`, and no console prompt before the aiming window. The sidecar it saves
 /// is the one a console run of the same video reads.
-fn aim(s: &Session, cache_root: &std::path::Path) -> Result<Option<vr::Config>> {
+fn aim(s: &Session, cache_root: &std::path::Path, fps: f64) -> Result<Option<vr::Config>> {
     let force = match &s.ask {
         VrAsk::Flat => return Ok(None),
         VrAsk::Fixed(c) => return Ok(Some(c.clone())),
@@ -815,14 +815,15 @@ fn aim(s: &Session, cache_root: &std::path::Path) -> Result<Option<vr::Config>> 
         return Ok(None);
     };
     // answered before, and not asked to answer again: reuse in silence
-    if need.clip.cfg.touched && !force {
+    if need.clip.cfg.answered() && !force {
         let cfg = need.clip.cfg;
         return Ok((!cfg.skip).then_some(cfg));
     }
     anyhow::ensure!(gui::can_open(), "this video wants aiming, and there is no display to aim on");
     s.waiting("console.stage.vr");
-    let mut done = gui::aim(vec![need.clip])?;
+    let mut done = gui::aim(vec![need.clip], fps)?;
     let cfg = done.pop().map(|c| c.cfg).context("the aiming window returned no clip")?;
+    anyhow::ensure!(cfg.answered(), "waiting for the VR view");
     let info = if cfg.skip {
         "not VR".to_string()
     } else {

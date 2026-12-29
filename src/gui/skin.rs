@@ -805,6 +805,9 @@ pub fn printed(key: &str) -> String {
 /// The icons, by what they stand for here.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Icon {
+    Split,
+    Join,
+    Undo,
     Aim,
     Again,
     Ask,
@@ -880,6 +883,9 @@ impl Icon {
     /// Where it sits in the icon face.
     const fn glyph(self) -> &'static str {
         match self {
+            Icon::Split => "\u{eae0}",
+            Icon::Join => "\u{ed3e}",
+            Icon::Undo => "\u{e08a}",
             Icon::Aim => "\u{e1d6}",
             Icon::Again => "\u{e036}",
             Icon::Ask => "\u{e3e8}",
