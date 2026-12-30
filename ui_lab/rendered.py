@@ -9,7 +9,9 @@ from spec import ROOT
 HOSTS = {"root", "scene", "grip", "about", "options", "card", "rack", "speed", "travel", "near", "past-edge", "no-3d"}
 for group in links.CHOICES.values():
     HOSTS.update(group)
+HOSTS.update({"playing", "picks", "model-list"})
 HOSTS.update(links.NUMBERS)
+HOSTS.update("n-" + key[2:] for key in links.POINTER["knobs"].split() if key.startswith("k-"))
 HOSTS.update("k-" + key for key in (*links.PICKS, *links.NUMBERS, "model"))
 REQUIRED = set(" ".join(links.POINTER.values()).split())
 LITERAL = {key for key in REQUIRED if not key.startswith("@")}
@@ -38,11 +40,18 @@ def family(key, state):
             return "bench.point"
         if screen == "crop" and i < len(state["crop"]["rects"]):
             return "crop.shot"
+    # The long model menu fixture has twelve entries, including Atlas and Birch.
+    if screen in ("den", "bench") and re.fullmatch(r"(favorite|model)-\d+", key) and int(key.split("-")[1]) < 12:
+        return "picker." + key.partition("-")[0]
+    if screen == "den" and re.fullmatch(r"(drop|held)-\d+", key) and int(key[5:]) < state["den"]["held"]:
+        return "den." + key.partition("-")[0]
     if screen == "den" and re.fullmatch(r"pick-\d+", key) and int(key[5:]) < state["den"]["rows"]:
         return "den.pick"
     if screen == "den" and re.fullmatch("crumb-[0-3]", key):
         return "den.crumb"
     if screen == "board":
+        if re.fullmatch(r"speed-\d+", key) and int(key[6:]) < state["queue"]["n"]:
+            return "board.speed"
         if re.fullmatch(r"sign-\d+", key) and int(key[5:]) < state["queue"]["n"]:
             return "board.sign"
         if re.fullmatch(r"do-\d+", key) and int(key[3:]) < state["queue"]["n"]:

@@ -94,7 +94,7 @@ def aim(name, *sequence, fixture="aim", **kw):
 aim("layout", "click:layout-1 aim.config.layout=tb aim.eye=true aim.size=[512,128] aim.film_sizes.0=[512,128]",
     "click:layout-2 aim.config.layout=mono aim.size=[512,256] aim.film_sizes.7=[512,256]",
     "click:layout-0 aim.config.layout=sbs aim.size=[256,256] aim.film_sizes.0=[256,256]",
-    start="aim.size=[256,256] aim.film_sizes#8", rows=ALL)
+    start="aim.size=[256,256] aim.film_sizes#8 aligned.aim=true", rows=ALL)
 aim("projection", "click:proj-1 aim.config.projection=fisheye", "click:proj-2 aim.config.projection=equirect",
     "click:proj-0 aim.config.projection=hequirect", rows=STRESS)
 aim("range", "click:in aim.in=3960", "click:out aim.error=true aim.out=12000", "key:right",

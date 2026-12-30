@@ -2,6 +2,42 @@
 use super::*;
 use serde_json::{json, Value};
 
+/// Compare the inside edges of framed controls in device pixels. In
+/// particular a one-pixel error can be less than one layout unit.
+fn alignment(scale: f32) -> Value {
+    BOUNDS.with_borrow(|b| {
+        let same = |ids: &[&str], measure: fn(&[f32; 8]) -> f32| {
+            let first = b.get(ids[0])?;
+            Some(ids.iter().all(|id| b.get(*id).is_some_and(|r|
+                (measure(r) * scale).round() == (measure(first) * scale).round())))
+        };
+        let right = |r: &[f32; 8]| r[0] + r[2];
+        let height = |r: &[f32; 8]| r[3];
+        let twice_center = |r: &[f32; 8]| 2. * r[0] + r[2];
+        // The scroll content moves. Its clip stays at the viewport edges.
+        let fills_list = |first: &str, last: &str| {
+            let list = b.get("model-list")?;
+            let first = b.get(first)?;
+            let last = b.get(last)?;
+            let top = first[1] - list[5];
+            let bottom = list[7] - last[1] - last[3];
+            Some((top * scale).round() == 0. && (bottom * scale).round() == 0.)
+        };
+        let style = ["model", "intensity-more", "depth", "stillness", "cutsmooth", "filler"];
+        json!({
+            "style": same(&style, right) == Some(true) && same(&style, height) == Some(true),
+            "videos": same(&["model", "start"], right),
+            "aim": same(&["layout", "proj", "done"], right) == Some(true)
+                && same(&["layout", "proj", "burst"], height) == Some(true),
+            "settings": same(&["lang", "audio", "volume", "zoom", "opening", "animation", "files"], height),
+            "storage": same(&["files-card", "keep"], twice_center),
+            "picker": same(&["model", "model-list"], twice_center),
+            "first_page": fills_list("model-0", "model-7"),
+            "last_page": fills_list("model-4", "model-11"),
+        })
+    })
+}
+
 pub enum Target {
     Main(Entity<Root>),
     Editor(Entity<bench::Bench>),
@@ -259,6 +295,7 @@ impl Target {
                 v["aim"] = a.read(cx).lab_state(w);
             }
         }
+        v["aligned"] = alignment(w.scale_factor());
         if v["place"] == "crop" {
             // The scrub bar ends at the shot panel. Keep the entire toggle
             // to the left of both the panel and its acceptance button.

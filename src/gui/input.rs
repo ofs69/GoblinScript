@@ -33,6 +33,7 @@ pub struct Line {
     marked: Option<Range<usize>>,
     shaped: Option<ShapedLine>,
     at: Option<Bounds<Pixels>>,
+    scroll: Pixels,
     dragging: bool,
 }
 
@@ -49,6 +50,7 @@ impl Line {
             marked: None,
             shaped: None,
             at: None,
+            scroll: px(0.0),
             dragging: false,
         }
     }
@@ -154,7 +156,7 @@ impl Line {
 
     fn index_at(&self, p: Point<Pixels>) -> usize {
         match (&self.at, &self.shaped) {
-            (Some(b), Some(l)) if !self.text.is_empty() => l.closest_index_for_x(p.x - b.left()),
+            (Some(b), Some(l)) if !self.text.is_empty() => l.closest_index_for_x(p.x - b.left() + self.scroll),
             _ => 0,
         }
     }
@@ -248,8 +250,8 @@ impl EntityInputHandler for Line {
         let l = self.shaped.as_ref()?;
         let r = self.range8(&r);
         Some(Bounds::from_corners(
-            point(b.left() + l.x_for_index(r.start), b.top()),
-            point(b.left() + l.x_for_index(r.end), b.bottom()),
+            point(b.left() - self.scroll + l.x_for_index(r.start), b.top()),
+            point(b.left() - self.scroll + l.x_for_index(r.end), b.bottom()),
         ))
     }
     fn selection_bounds_for_range(
@@ -274,7 +276,7 @@ struct Ink {
 
 impl Element for Ink {
     type RequestLayoutState = ();
-    type PrepaintState = (ShapedLine, Vec<PaintQuad>, bool);
+    type PrepaintState = (ShapedLine, PaintQuad, Pixels);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -328,15 +330,20 @@ impl Element for Ink {
         };
         let shaped =
             window.text_system().shape_line(shown, ts.font_size.to_pixels(window.rem_size()), &runs, None);
-        let x = |i: usize| if empty { b.left() } else { b.left() + shaped.x_for_index(i) };
+        // Reserve the entire caret, even when the last glyph just fits.
+        let width = self.sk.snap(px(2.0));
+        let room = (b.size.width - width).max(px(0.0));
+        let pos = |i: usize| if empty { px(0.0) } else { self.sk.snap(shaped.x_for_index(i)) };
+        let head = pos(l.head());
+        let scroll = l.scroll.min(pos(l.text.len()) - room).min(head).max(head - room).max(px(0.0));
+        let x = |i| b.left() - scroll + pos(i);
         let quad = if l.sel.is_empty() {
-            fill(Bounds::new(point(x(l.head()), b.top()), size(px(2.0), b.size.height)), self.sk.hi_bright)
+            fill(Bounds::new(point(x(l.head()), b.top()), size(width, b.size.height)), self.sk.hi_bright)
         } else {
             let sel = Bounds::from_corners(point(x(l.sel.start), b.top()), point(x(l.sel.end), b.bottom()));
             fill(sel, fade(self.sk.hi, 0.35))
         };
-        let focused = l.focus.is_focused(window);
-        (shaped, vec![quad], focused)
+        (shaped, quad, scroll)
     }
     fn paint(
         &mut self,
@@ -344,7 +351,7 @@ impl Element for Ink {
         _: Option<&gpui::InspectorElementId>,
         b: Bounds<Pixels>,
         _: &mut (),
-        (shaped, quads, focused): &mut Self::PrepaintState,
+        (shaped, quad, scroll): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -354,17 +361,17 @@ impl Element for Ink {
             super::lab::INPUT.replace(Some(ElementInputHandler::new(b, self.line.clone())));
         }
         window.handle_input(&focus, ElementInputHandler::new(b, self.line.clone()), cx);
-        if *focused {
-            for q in quads.drain(..) {
-                window.paint_quad(q);
-            }
+        if focus.is_focused(window) {
+            window.paint_quad(quad.clone());
         }
         let h = window.line_height();
-        let _ = shaped.paint(b.origin, h, gpui::TextAlign::Left, None, window, cx);
+        let origin = point(b.left() - *scroll, b.top());
+        let _ = shaped.paint(origin, h, gpui::TextAlign::Left, None, window, cx);
         let shaped = shaped.clone();
         self.line.update(cx, |l, _| {
             l.shaped = Some(shaped);
             l.at = Some(b);
+            l.scroll = *scroll;
         });
     }
 }

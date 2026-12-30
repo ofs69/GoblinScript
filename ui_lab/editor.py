@@ -7,7 +7,7 @@ def bench(name, *sequence, fixture="bench", **kw):
 
 
 bench("layout", "click:points bench.points=true", "click:crop bench.crop=true", "click:loud bench.loud=false",
-      "click:points bench.points=false bench.crop=true", rows=ALL, fixture="bench.long")
+      "click:points bench.points=false bench.crop=true", rows=ALL, fixture="bench.long", start="aligned.style=true")
 bench("resize", "resize:960x640 width=960 height=640 bench.points=true", "resize:1920x1080 width=1920 height=1080",
       "resize:1280x720 width=1280 height=720", fixture="bench.points.fine")
 bench("preview", "click:play bench.play=true", "wait:100 bench.frame=123", "wait:300 bench.frame=132",
@@ -32,7 +32,8 @@ bench("loading", "key:p bench.pins#0 bench.said=null", "key:shift-up bench.pins#
       why="Nothing can be changed before the script is here, and leaving always works.")
 bench("scripts", "click:script- bench.idx=0", "click:script+ bench.idx=1", "click:script+ bench.idx=1",
       "click:script- bench.idx=0", "click:onward bench.idx=1", "click:onward place=board")
-bench("model", "click:model", "click:model-1 bench.pack=Birch bench.written=true", "click:model", "click:model-0 bench.pack=Atlas", "key:ctrl-z bench.pack=Birch")
+bench("model", "click:model aligned.picker=true", "click:model-1 bench.pack=Birch bench.written=true",
+      "click:model aligned.picker=true", "click:model-0 bench.pack=Atlas", "key:ctrl-z bench.pack=Birch", rows=ALL)
 bench("favorite", "click:model", "click:favorite-1 bench.pack=Atlas bench.written=false bench.undo=0 settings.favorite=Birch",
       "click:model-1 bench.pack=Birch", "key:ctrl-z bench.pack=Atlas settings.favorite=Birch", "key:escape place=board settings.favorite=Birch")
 bench("separate", "key:p bench.pins#1 bench.said^", "click:script+ bench.idx=1 bench.pins#0 bench.undo=0 bench.said=null",

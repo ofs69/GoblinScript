@@ -10,7 +10,7 @@ def boot(name, fixture, *sequence, **kw):
     root(name, fixture, *sequence, screen="startup", **kw)
 
 
-boot("first", "small", "hover:cover den.rows=6 queue.n=0", start="den.focus=true root.splash=false root.probe_waiting=false", rows=ALL)
+boot("first", "small", "hover:cover den.rows=6 queue.n=0", start="den.focus=true root.splash=false root.probe_waiting=false aligned.videos=true", rows=ALL)
 case("startup.watch", "small", "hover:scene:.1:.8 gaze~", "hover:scene:.9:.8 gaze~", "wait:200 place=den",
      rows=MOTION)
 boot("args", "launch.splash", "key:s queue.n=1 queue.phases.0=Checking", start="root.splash=false root.probe_waiting=false den.picked=1", rows=MOTION)
@@ -85,7 +85,7 @@ root("zoom", "small", "click:menu", *(f"click:zoom-{i} want={v}" for i, v in enu
 root("menu-focus", "small", "key:ctrl-, root.focus=true", "key:tab focus~", "key:right lang=zh-CN", "key:left lang=en-US",
      "key:tab focus~", "key:right audio=Silent", "key:left audio=Cues",
      "key:escape den.focus=true")
-root("settings", "small.long", "click:menu root.menu=true", "click:keys root.help=true root.menu=false",
+root("settings", "small.long", "click:menu root.menu=true aligned.settings=true", "click:keys root.help=true root.menu=false",
      "click:shut root.help=false den.focus=true", rows=ALL)
 root("help-outside", "small", "key:f1", "click:help:.02:.1 root.help=true", "key:f3 root.help=true place=den",
      "click:help-behind:.01:.5 root.help=false den.focus=true")
@@ -112,7 +112,7 @@ files("folder", "click:folder calls@open", "key:escape root.files=false board.fo
 files("retention", *(f"click:keep-{i} queue.keep={k} settings.keep={k}"
                      for i, k in [(1, "Upto(25)"), (2, "Upto(50)"), (3, "Upto(100)"), (4, "Everything"), (0, "Nothing")]))
 files("forced", "key:escape queue.keep=Everything", fixture="storage.kept")
-files("breakdown", *(f"click:@root.files.{k}:.25 root.expanded={k.title()}" for k in ["queue", "broken", "done", "recent"]),
+files("breakdown", *(f"click:@root.files.{k}:.25 root.expanded={k.title()} aligned.storage=true" for k in ["queue", "broken", "done", "recent"]),
       "click:@root.files.recent:.25 root.expanded=null", rows=STRESS)
 files("scroll", "click:@root.files.broken:.2", "wheel:lots:.5:.5:-400 root.expanded=Broken",
       "wheel:lots:.5:.5:400 root.expanded=Broken", fixture="storage.lots")
@@ -177,7 +177,7 @@ for edge in ("top", "bottom", "left", "right", "top-left", "bottom-left", "top-r
 # in this case. Walk to each stop, wrap forward and backward, then restore.
 for fixture, screen, count, rows in [
     ("small", "den", 17, ("desk",)), ("mixed", "board", 20, DEFAULT), ("bench", "bench", 24, DEFAULT),
-    ("crop", "crop", 15, DEFAULT), ("aim", "aim", 16, DEFAULT),
+    ("crop", "crop", 15, DEFAULT), ("aim", "aim", 18, DEFAULT),
     # The Windows-only Drives control accounts for one extra forward tab.
     ("small", "den", 16, ("linux",)),
 ]:
@@ -194,7 +194,7 @@ for fixture, screen, count, rows in [
          rows=rows, why=f"Visit {count} separate {screen} controls, wrap both ways and restore screen focus.")
 
 # Only Next adds a stop in the batch editor. Previous starts disabled.
-for mode, kind, count in [("cli", "aim", 14), ("cli", "crop", 10), ("cli", "bench", 20), ("api", "bench", 19)]:
+for mode, kind, count in [("cli", "aim", 16), ("cli", "crop", 10), ("cli", "bench", 20), ("api", "bench", 19)]:
     case(f"windows.{mode}.{kind}.focus", f"standalone.{kind}.{mode}", "key:tab focus~", "key:tab focus~",
          "key:shift-tab focus=1", *(f"key:tab focus={i}" for i in range(2, count + 1)),
          "key:tab focus=1", f"key:shift-tab focus={count}", f"key:shift-tab:{count - 1} focus=1",

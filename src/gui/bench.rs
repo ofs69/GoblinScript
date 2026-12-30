@@ -22,7 +22,7 @@ use super::demo::{self, Mood};
 use super::knobs::{self, House, Kind, Knob, GROUPS};
 use super::player::{self, Player};
 use super::skin::{cmd, fade, mix, px, raw, BAR, CTL, Cmd, Icon, FIELD, FULL, GAP, Mark, NAME, PAD, SCREEN, SIDE, Skin, Tone};
-use super::surface::{cap, frac, groove, print, slid, slider, surface, Held, Touch};
+use super::surface::{cap, centered, frac, groove, marker, print, slid, slider, surface, Held, Touch};
 use super::{act, hint, clock, frame, tip, Screen};
 use crate::bundle::Bundle;
 use crate::style::{level_at, place, Action, Passage, POINT_TOL_MS};
@@ -1240,12 +1240,16 @@ impl Ink {
         for (p, held) in self.passages.iter().map(|p| (p, false)).chain(self.trial.iter().map(|p| (p, true))) {
             let (a, z) = (x(p.from as f64), x(p.to as f64));
             quad(window, clip(a), p_top(b), clip(z) - clip(a), p_foot(b) - p_top(b), fade(sk.rival, if held { 0.16 } else { 0.08 }));
-            for (at, side) in [(a, 1.0), (z, -1.0)] {
-                quad(window, at - px(1.0), p_top(b), px(if held { 2.0 } else { 1.0 }), p_foot(b) - p_top(b), sk.rival);
+            let stroke = sk.snap(px(if held { 2.0 } else { 1.0 }));
+            for (at, start) in [(a, true), (z, false)] {
+                let left = sk.snap(at - if held { stroke / 2.0 } else { stroke });
+                quad(window, left, p_top(b), stroke, p_foot(b) - p_top(b), sk.rival);
                 if held {
-                    // something to take hold of, on the inside
-                    let grip = Bounds::new(point(at - px(if side > 0.0 { 1.0 } else { 7.0 }), p_top(b)), size(px(8.0), px(24.0)));
-                    cap(window, grip, sk.edge, sk.rival, false);
+                    // The grip sits inside, flush with the outside of its line.
+                    let width = sk.snap(px(8.0));
+                    let x = if start { left } else { left + stroke - width };
+                    let grip = Bounds::new(point(x, p_top(b)), size(width, px(24.0)));
+                    cap(window, grip, sk, sk.rival, false);
                 }
             }
             let room = f32::from(clip(z) - clip(a));
@@ -1255,7 +1259,7 @@ impl Ink {
             }
         }
         for c in &self.cuts {
-            quad(window, x(*c), p.origin.y, px(1.0), p.size.height, fade(sk.ink_soft, 0.55));
+            quad(window, sk.snap(x(*c)), p.origin.y, sk.snap(px(1.0)), p.size.height, fade(sk.ink_soft, 0.55));
         }
         // how sure the goblins are, as a floor of light under the lines
         for w in self.conf.windows(2) {
@@ -1294,17 +1298,18 @@ impl Ink {
         let room = f32::from(p.size.width) / self.actions.len().max(1) as f32 > 9.0;
         for a in &self.actions {
             let mine = self.pins.contains(&a.at);
-            let (cx0, cy) = (x(a.at as f64), y(a.pos as f64));
+            let at = point(x(a.at as f64), y(a.pos as f64));
             if mine {
-                quad(window, cx0 - px(5.0), cy - px(5.0), px(10.0), px(10.0), sk.bg);
-                quad(window, cx0 - px(4.0), cy - px(4.0), px(8.0), px(8.0), sk.warn);
+                let dot = centered(sk, at, 8.0, 8.0);
+                window.paint_quad(fill(dot.dilate(sk.snap(px(1.0))), sk.bg));
+                window.paint_quad(fill(dot, sk.warn));
             } else if room {
-                quad(window, cx0 - px(2.5), cy - px(2.5), px(5.0), px(5.0), sk.ink);
+                window.paint_quad(fill(centered(sk, at, 5.0, 5.0), sk.ink));
             }
         }
         let mid = b.origin.x + b.size.width / 2.0;
         // down to the times, not through them
-        quad(window, mid - px(1.0), b.origin.y, px(2.0), b.size.height - px(AIR.1), sk.hi_bright);
+        marker(window, sk, Bounds::new(b.origin, size(b.size.width, b.size.height - px(AIR.1))), mid, px(2.0), sk.hi_bright);
     }
 }
 
@@ -1317,16 +1322,17 @@ fn overview(sk: &Skin, l: &Look, now: f64, span: f64, pins: &[i64], b: Bounds<Pi
     let line = Bounds::new(b.origin, size(b.size.width, b.size.height - px(8.0)));
     super::trace::paint(window, line, &l.actions, l.t0, l.dur);
     let x = |t: f64| b.origin.x + raw(((t - l.t0) / l.dur) as f32 * w);
-    let foot = b.origin.y + b.size.height;
+    let h = sk.snap(px(6.0));
+    let marks = Bounds::new(point(b.left(), b.bottom() - h), size(b.size.width, h));
     for d in &l.diffs {
-        quad(window, x(d[0] as f64), foot - px(6.0), px(2.0), px(6.0), sk.rival);
+        marker(window, sk, marks, x(d[0] as f64) + px(1.0), px(2.0), sk.rival);
     }
     for p in pins {
-        quad(window, x(*p as f64) - px(1.0), foot - px(6.0), px(3.0), px(6.0), sk.warn);
+        marker(window, sk, marks, x(*p as f64) + px(0.5), px(3.0), sk.warn);
     }
     let half = raw((span / l.dur) as f32 * w / 2.0);
     quad(window, x(now) - half, b.origin.y, half * 2.0, b.size.height, fade(sk.ink, 0.12));
-    quad(window, x(now) - px(1.0), b.origin.y, px(2.0), b.size.height, sk.hi_bright);
+    marker(window, sk, b, x(now), px(2.0), sk.hi_bright);
 }
 
 impl Bench {
@@ -1344,7 +1350,8 @@ impl Bench {
             let w = gauge_well(b);
             quad(window, w.origin.x, w.origin.y, w.size.width, w.size.height, sk.shade);
             for i in 0..=20 {
-                let y = w.origin.y + w.size.height * (i as f32 / 20.0);
+                // Both endpoint ticks belong inside the well.
+                let y = (w.origin.y + w.size.height * (i as f32 / 20.0)).min(w.bottom() - sk.hair());
                 let long = i % 5 == 0;
                 quad(window, w.origin.x, y, if long { px(12.0) } else { px(6.0) }, sk.hair(), sk.edge);
                 quad(window, w.origin.x + w.size.width - px(6.0), y, px(6.0), sk.hair(), sk.edge);
@@ -1357,7 +1364,7 @@ impl Bench {
                 quad(window, w.origin.x + px(16.0), y, w.size.width - px(32.0), foot - y, sk.hi_dim);
                 // the handle: something to take hold of, and it is
                 let knob = Bounds::new(point(w.origin.x + px(5.0), y - px(8.0)), size(w.size.width - px(10.0), px(16.0)));
-                cap(window, knob, sk.edge, sk.hi_bright, false);
+                cap(window, knob, sk, sk.hi_bright, false);
                 print(sk, show(v), point(mid, b.origin.y + px(CTL / 2.0)), sk.hi_bright, TextAlign::Center, window, cx);
             }
             if let Some(v) = b_ {
@@ -1397,7 +1404,7 @@ impl Bench {
             let s = &c.segs[i];
             Some((s.x as f32, s.y as f32, s.w as f32, s.h as f32))
         });
-        let line = sk.warn;
+        let overlay = sk.clone();
         let screen = screen.child(
             gpui::canvas(
                 |_, _, _| {},
@@ -1407,7 +1414,7 @@ impl Bench {
                         player::show(window, cx, at, img);
                     }
                     if let Some(r) = rect {
-                        super::crop::mask(window, at, r, line);
+                        super::crop::mask(window, &overlay, at, r, overlay.warn);
                     }
                 },
             )
@@ -1660,7 +1667,7 @@ impl Bench {
         if !self.versus {
             return plate(col);
         }
-        col = col.children(some.then(|| sk.choice("rival", Some(FULL), named, on, cx, |b: &mut Self, r, _, _| b.against(r))));
+        col = col.children(some.then(|| sk.choice("rival", Some(FULL), named, on, cx, |b: &mut Self, r, _, _| b.against(r)).w_full()));
         if let Rival::Model(m) = &desk.rival {
             col = col.child(
                 sk.button("here", (Icon::Robot, t!("bench.here", model = m)), if self.trial.is_some() { Tone::Off } else { Tone::Plain }).w_full().justify_center()
@@ -1702,7 +1709,7 @@ impl Bench {
         let live = (k.live)(&t.params);
         // a number that means nothing now is not turned by accident either
         let quiet = if live { sk.clone() } else { sk.stopping(false) };
-        let shut = || div().absolute().top_0().bottom_0().right_0().w(px(FIELD)).block_mouse_except_scroll();
+        let shut = || div().absolute().inset_0().block_mouse_except_scroll();
         let (words, help) = (sk.label(bt("knob", k.name)), bt("help", &format!("{}.body", k.help)));
         let id = SharedString::from(format!("k-{}", k.name));
         const SIGN: f32 = 14.0;
@@ -1733,7 +1740,7 @@ impl Bench {
         let row = div().relative().flex().flex_none().items_center().gap(px(GAP)).min_h(px(CTL))
             .child(name.w(px(NAME)).h(px(CTL)).flex_none().when(!live, |d| d.opacity(super::skin::OFF)));
         let dim = |d: Div| d.when(!live, |d| d.opacity(super::skin::OFF));
-        let held = div().flex().flex_1().items_center().gap(px(GAP));
+        let held = div().relative().flex().flex_1().min_w_0().items_center().gap(px(GAP));
         let held = match &k.kind {
             Kind::Pick { opts, get, .. } => {
                 let cur = get(&t.params);
@@ -1744,7 +1751,7 @@ impl Bench {
                     opts.iter().position(|o| *o == cur),
                     cx,
                     move |b: &mut Self, o: &'static str, _, _| b.pick(k, o),
-                ))
+                ).w_full())
             }
             Kind::Num { lo, hi, get, own, .. } => {
                 let v = get(&t.params, &self.house);
@@ -1783,7 +1790,7 @@ impl Bench {
                     .child(small(format!("{}-more", k.name), Mark::More).on_click(step(1.0)))
             }
         };
-        row.child(dim(held)).children((!live).then(shut))
+        row.child(dim(held).children((!live).then(shut)))
     }
 
     /// Points placed and taken out by hand.

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::{div, point, prelude::*, Anchor, App, Bounds, Context, Div, Global, Pixels, SharedString};
 
-use super::skin::{fade, mark, px, raw, Icon, Mark, Skin, CTL, FIELD, GAP, PAD, ROW};
+use super::skin::{fade, mark, px, raw, Icon, Mark, Skin, CTL, GAP, PAD, ROW};
 use super::{tip, Measured, Screen};
 use crate::{settings::Settings, t};
 
@@ -74,7 +74,7 @@ impl Picker {
             }));
         let bounds = self.bounds.clone();
         // measured around the key, whose own bounds move when it is pressed
-        let field = div().relative().flex_none().w(px(FIELD)).h(px(CTL)).child(div().size_full().child(button))
+        let field = div().relative().flex_1().min_w_0().h(px(CTL)).child(div().size_full().child(button))
             .on_children_prepainted(move |children, _, _| bounds.set(children[0]));
         if !self.open {
             return field;
@@ -82,15 +82,18 @@ impl Picker {
         // where the key stands while it is down
         let mut at = self.bounds.get();
         at.origin.y += px(1.0);
-        let frame = sk.popup_frame().w(px(FIELD))
+        let frame = sk.popup_frame().w(at.size.width)
             .on_mouse_down_out(cx.listener(move |v, e: &gpui::MouseDownEvent, _, cx| {
                 if !at.contains(&e.position) {
                     picker(v).close();
                     cx.notify();
                 }
             }));
-        let mut list = sk.slot().measured("model-list").w_full().flex().flex_col()
-            .p(px(2.0) - raw(1.0)).max_h(px(8.0 * ROW + 4.0)).overflow_y_scroll();
+        // Only the rows scroll. Keep the border and padding fixed around
+        // the viewport so both ends show eight whole rows with equal insets.
+        let slot = sk.slot().w_full().p(px(2.0) - raw(1.0));
+        let mut list = div().measured("model-list").w_full().flex().flex_col()
+            .max_h(sk.snap(px(ROW)) * 8.0).overflow_y_scroll();
         // lets the light on the chosen row through
         let hot = fade(sk.edge, 0.25);
         for (i, name) in order {
@@ -128,7 +131,7 @@ impl Picker {
         }
         field.child(gpui::deferred(
             gpui::anchored().attach(at, Anchor::BottomLeft).offset(point(px(0.), px(4.)))
-                .snap_to_window_with_margin(px(GAP)).child(frame.child(list)),
+                .snap_to_window_with_margin(px(GAP)).child(frame.child(slot.child(list))),
         ))
     }
 }

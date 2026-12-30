@@ -1421,7 +1421,7 @@ impl Root {
             .child(
                 div().measured("menu").absolute().top(px(4.0))
                     // under the button that opened it
-                    .right(if chrome::ours(window) { px(3.0 * chrome::BUTTON) } else { raw(0.0) })
+                    .right(if chrome::ours(window) { chrome::controls_width(sk, window) } else { raw(0.0) })
                     .occlude()
                     .rounded(px(skin::ROUND)).bg(skin::sheen(sk.panel, 0.05, 0.12)).border_1().border_color(sk.edge).shadow(skin::lifted()).p(px(PAD)).flex().flex_col().gap(px(GAP))
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -1701,7 +1701,7 @@ impl Root {
                     s.keep = k;
                     s.save();
                 },
-            )
+            ).w_full()
         });
         let root = std::path::absolute(self.engine.root()).unwrap_or_else(|_| self.engine.root().to_path_buf());
         #[cfg(not(feature = "ui-lab"))]
@@ -1714,7 +1714,7 @@ impl Root {
         div().measured("files-behind").absolute().inset_0().flex().items_center().justify_center().bg(gpui::rgba(0x0a0820c0)).occlude()
             .on_click(cx.listener(|r, _, window, cx| r.command("files", window, cx)))
             .child(
-                sk.slab().measured("files-card").occlude().w(px(wide)).max_h_full().overflow_y_scroll().p(px(24.0) - raw(1.0)).flex().flex_col().gap(px(16.0))
+                sk.slab().measured("files-card").occlude().w(px(wide)).max_h_full().overflow_y_scroll().p(sk.padding_inside(24.0)).flex().flex_col().gap(px(16.0))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div().flex().items_center().gap(px(PAD))

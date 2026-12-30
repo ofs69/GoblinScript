@@ -29,11 +29,12 @@ den("options", "click:cropedit den.edit=false", "click:autocrop den.crop=false",
     "click:autocrop den.crop=true", "click:cropedit den.edit=true")
 den("model", "click:model", "click:model-1 den.model=Birch", "click:model", "click:model-0 den.model=Atlas", "click:model", "click:model-1",
     "click:autocrop", "key:space", "click:start queue.opts.model=Birch queue.opts.autocrop=false")
-den("scroll.models", "click:model", "wheel:model-list:.5:.5:-400 den.model=Atlas",
-    "click:model-11 den.model=Cedar-11", fixture="small.models",
+den("scroll.models", "click:model aligned.picker=true aligned.first_page=true",
+    "wheel:model-list:.5:.5:-400 den.model=Atlas aligned.last_page=true",
+    "click:model-11 den.model=Cedar-11", fixture="small.models", rows=ALL,
     why="Reach and choose the last model when the list is taller than the popup.")
-den("model.outside", "click:model", "click:every den.picked=6 den.model=Atlas",
-    "click:model", "click:model-1 den.model=Birch")
+den("model.outside", "click:model aligned.picker=true", "click:every den.picked=6 den.model=Atlas",
+    "click:model aligned.picker=true", "click:model-1 den.model=Birch", rows=ALL)
 den("favorite", "click:model", "click:favorite-1 settings.favorite=Birch den.model=Atlas",
     "click:favorite-0 settings.favorite=Atlas den.model=Atlas", "click:favorite-0 settings.favorite=null den.model=Atlas",
     "click:favorite-1", "key:escape den.model=Atlas", "click:model", "click:model-0 settings.favorite=Birch den.model=Atlas",
@@ -226,7 +227,9 @@ line("outside", "key:ctrl-f", "text:abcdefghijklmn", "press:line:.01 den.filter.
      "press:about:.1:.2 den.filter.drag=false den.filter.start% den.filter.end%",
      "drag:line:.17 den.filter.drag=false den.filter.start% den.filter.end%",
      "release:line:.17 den.filter.drag=false den.filter.start% den.filter.end%")
-line("long", "key:ctrl-f", "text:" + "abcdef" * 20 + " den.filter.end=120",
-     "key:home den.filter.start=0", "key:end den.filter.end=120", "key:shift-home den.filter.start=0 den.filter.end=120")
+line("long", "key:ctrl-f", "text:" + "abcdef" * 20 + " den.filter.end=120 den.filter.scroll>0",
+     "click:line:.5 den.filter.start>80 den.filter.end<120",
+     "key:home den.filter.start=0 den.filter.scroll=0", "key:end den.filter.end=120 den.filter.scroll>0",
+     "key:shift-home den.filter.start=0 den.filter.end=120 den.filter.scroll=0", rows=STRESS)
 line("link", "click:link den.link.focus=true", "text:sample den.link.text=sample", "key:ctrl-a", "key:ctrl-x clip=sample",
      'key:ctrl-v den.link.text=sample', "key:escape den.linking=false den.focus=true")

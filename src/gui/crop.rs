@@ -10,7 +10,7 @@ use gpui::{
 
 use super::player::{self, Player, Reel};
 use super::skin::{cmd, fade, paint, px, BAR, CTL, Cmd, Icon, GAP, Mark, PAD, SIDE, Skin, Tone};
-use super::surface::{frac, surface, Touch};
+use super::surface::{frac, marker, surface, Touch};
 use super::{act, clock, frame, hint, Screen};
 use crate::autocrop::{Rect, IDENTITY, MIN_SIDE_FRAC};
 use crate::cropedit::{Answer, Ask, Editor};
@@ -97,9 +97,13 @@ const CMDS: &[Cmd] = &[
 ];
 
 /// Darken what the rect leaves out, and outline it.
-pub fn mask(window: &mut Window, at: Bounds<Pixels>, r: (f32, f32, f32, f32), line: Rgba) {
-    let (x, y) = (at.origin.x + at.size.width * r.0, at.origin.y + at.size.height * r.1);
-    let (w, h) = (at.size.width * r.2, at.size.height * r.3);
+pub fn mask(window: &mut Window, sk: &Skin, at: Bounds<Pixels>, r: (f32, f32, f32, f32), line: Rgba) -> Bounds<Pixels> {
+    // All four strokes and handles use the same painted corners. Keep the
+    // unrounded rectangle for editing and for the video itself.
+    let x = sk.snap(at.left() + at.size.width * r.0);
+    let y = sk.snap(at.top() + at.size.height * r.1);
+    let w = sk.snap(at.left() + at.size.width * (r.0 + r.2)) - x;
+    let h = sk.snap(at.top() + at.size.height * (r.1 + r.3)) - y;
     let (right, foot) = (at.origin.x + at.size.width, at.origin.y + at.size.height);
     let mut q = |x: Pixels, y: Pixels, w: Pixels, h: Pixels, c: Rgba| {
         window.paint_quad(fill(Bounds::new(point(x, y), size(w.max(px(0.0)), h.max(px(0.0)))), c));
@@ -110,12 +114,14 @@ pub fn mask(window: &mut Window, at: Bounds<Pixels>, r: (f32, f32, f32, f32), li
     q(at.origin.x, y, x - at.origin.x, h, dark);
     q(x + w, y, right - x - w, h, dark);
     // dark inside bright: one of the two shows on any picture
-    for (t, c) in [(px(3.0), rgb(paint::WELL)), (px(2.0), line)] {
+    let stroke = sk.snap(px(2.0));
+    for (t, c) in [(stroke + sk.snap(px(1.0)), rgb(paint::WELL)), (stroke, line)] {
         q(x, y, w, t, c);
         q(x, y + h - t, w, t, c);
         q(x, y, t, h, c);
         q(x + w - t, y, t, h, c);
     }
+    Bounds::new(point(x, y), size(w, h))
 }
 
 impl Crop {
@@ -493,6 +499,7 @@ impl Render for Crop {
             None => (None, 1.0, 0.0, false),
         };
         let pending = img.is_none() && self.error.is_none();
+        let overlay = sk.clone();
         let ink = move |b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let at = player::fit(b, aspect);
             let Some(img) = img else { return };
@@ -507,17 +514,15 @@ impl Render for Crop {
                 return;
             }
             player::show(window, cx, at, img);
-            mask(window, at, (r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32), line);
-            for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                let c = point(
-                    at.origin.x + at.size.width * (r.0 + r.2 * cx) as f32,
-                    at.origin.y + at.size.height * (r.1 + r.3 * cy) as f32,
-                );
-                // whole inside the picture, or a corner in its corner is half gone
-                let side = px(12.0);
-                let hold = |v: Pixels, from: Pixels, long: Pixels| (v - side / 2.0).max(from).min(from + long - side);
-                let c = point(hold(c.x, at.origin.x, at.size.width), hold(c.y, at.origin.y, at.size.height));
-                let rim = px(1.0);
+            let rect = mask(window, &overlay, at, (r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32), line);
+            let side = overlay.snap(px(12.0));
+            let rim = overlay.snap(px(1.0));
+            for corner in [rect.origin, rect.top_right(), rect.bottom_left(), rect.bottom_right()] {
+                // Keep the entire handle inside the picture at its edges.
+                let hold = |v: Pixels, from: Pixels, end: Pixels| {
+                    overlay.snap(v - side / 2.0).max(overlay.snap(from)).min(overlay.snap(end) - side)
+                };
+                let c = point(hold(corner.x, at.left(), at.right()), hold(corner.y, at.top(), at.bottom()));
                 window.paint_quad(fill(Bounds::new(c, size(side, side)), rgb(paint::WELL)));
                 window.paint_quad(fill(Bounds::new(point(c.x + rim, c.y + rim), size(side - rim * 2.0, side - rim * 2.0)), line));
             }
@@ -532,14 +537,15 @@ impl Render for Crop {
                 window.paint_quad(fill(Bounds::new(point(x, b.origin.y), size(w, b.size.height)), c));
             };
             q(b.origin.x, b.size.width, sk2.shade);
+            let tick = sk2.snap(px(1.0)).max(sk2.hair());
             for (i, (t, hand)) in starts.iter().enumerate() {
                 let end = starts.get(i + 1).map_or(dur, |s| s.0);
                 let c = if *hand { fade(sk2.warn, 0.5) } else { fade(sk2.hi_dim, if i % 2 == 0 { 0.45 } else { 0.7 }) };
                 q(x(*t), (x(end) - x(*t)).max(px(0.0)), c);
-                if i > 0 { q(x(*t), px(1.), sk2.hi_bright); }
+                if i > 0 { q(x(*t), tick, sk2.hi_bright); }
             }
-            for &t in &faint { q(x(t), px(1.), fade(sk2.ink, 0.35)); }
-            q(x(now) - px(1.0), px(3.0), sk2.hi_bright);
+            for &t in &faint { q(x(t), tick, fade(sk2.ink, 0.35)); }
+            marker(window, &sk2, b, x(now) + tick / 2.0, px(3.0), sk2.hi_bright);
         };
         let me = cx.entity();
         let zoom = 1.0 / r.2.max(r.3);

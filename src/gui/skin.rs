@@ -306,6 +306,10 @@ impl Skin {
     }
 
     pub fn now(window: &Window, _: &App) -> Skin {
+        Self::for_scale(window.scale_factor())
+    }
+
+    fn for_scale(scale: f32) -> Skin {
         Skin {
             bg: rgb(paint::BG),
             panel: rgb(paint::PANEL),
@@ -321,13 +325,30 @@ impl Skin {
             warn: rgb(paint::WARN),
             danger: rgb(paint::DANGER),
             stops: !BEHIND.get(),
-            scale: window.scale_factor().max(0.5),
+            scale: scale.max(0.5),
         }
     }
 
     /// One device pixel.
     pub fn hair(&self) -> Pixels {
         raw(1.0 / self.scale)
+    }
+
+    /// Match GPUI's layout and quad edges. A half pixel rounds toward zero.
+    pub fn snap(&self, distance: Pixels) -> Pixels {
+        let d = f32::from(distance) * self.scale;
+        raw((d.abs() - 0.5).ceil().copysign(d) / self.scale)
+    }
+
+    /// The painted width of border_1(), including its one-device-pixel minimum.
+    pub fn border(&self) -> Pixels {
+        self.snap(raw(1.0)).max(self.hair())
+    }
+
+    /// Leave this much room including the border. Layout rounds the two
+    /// independently, so subtract the border only after snapping both.
+    pub fn padding_inside(&self, inset: f32) -> Pixels {
+        (self.snap(px(inset)) - self.border()).max(raw(0.0))
     }
 
     fn set(&self, face: SharedString, s: SharedString, size: f32, line: f32) -> Div {
@@ -408,7 +429,7 @@ impl Skin {
     /// A slab in the side column. Its border is part of its padding, so that it is
     /// `FULL` wide inside, and what is as wide as that is not cut off.
     pub fn side_slab(&self) -> Div {
-        self.slab().occlude().p(px(PAD) - raw(1.0))
+        self.slab().occlude().p(self.padding_inside(PAD))
     }
 
     /// A narrow raised rim to carry a recessed list above the screen.
@@ -600,6 +621,10 @@ impl Skin {
         let longest = opts.iter().map(|o| breadth(&o.1)).fold(0.0, f32::max);
         let wide = wide.unwrap_or(opts.len() as f32 * (longest + 2.0 * GAP) + 4.0);
         let cols = columns(opts.len(), longest, wide - 4.0);
+        let rows = opts.len().div_ceil(cols).max(1);
+        // Keep the outside as tall as the neighbouring controls. A grid
+        // divides the remaining device pixels after the rim has been laid out.
+        let height = CTL + (rows - 1) as f32 * (CTL - 4.0);
         // one stop for all of it, and the arrows go from one to the next
         let (keys, turn): (Vec<K>, _) = (opts.iter().map(|o| o.0.clone()).collect(), pick.clone());
         let mut row = self.reach(self.slot().measured(SharedString::from(id.to_string())), sunk())
@@ -619,13 +644,14 @@ impl Skin {
                 }
                 cx.stop_propagation();
             }))
-            .grid().grid_cols(cols as u16).flex_none().w(px(wide)).p(px(2.0) - raw(1.0));
+            .grid().grid_cols(cols as u16).grid_rows(rows as u16)
+            .flex_none().w(px(wide)).h(px(height)).p(self.padding_inside(2.0));
         for (i, (k, words)) in opts.into_iter().enumerate() {
             let (lit, pick, hot) = (on == Some(i), pick.clone(), self.panel2);
             row = row.child(
                 div()
                     .measured(SharedString::from(format!("{id}-{i}")))
-                    .h(px(CTL - 4.0))
+                    .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
                     .flex()
@@ -1168,6 +1194,22 @@ mod tests {
             for z in ZOOMS {
                 assert_eq!((m * z).fract(), 0.0, "{m} at {z}");
             }
+        }
+    }
+
+    #[test]
+    fn a_border_and_its_padding_land_on_the_same_pixel_as_the_inset() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let sk = Skin::for_scale(scale);
+            for inset in [2.0, PAD, 24.0] {
+                let inside = sk.border() + sk.padding_inside(inset);
+                assert!(f32::from(inside - sk.snap(px(inset))).abs() < 1e-5, "{inset} at {scale}");
+            }
+        }
+        // Two logical pixels at 125% are exactly halfway between two and three.
+        let sk = Skin::for_scale(1.25);
+        for (logical, device) in [(2.0, 2.0), (-2.0, -2.0), (2.01, 3.0), (-2.01, -3.0)] {
+            assert_eq!(sk.snap(raw(logical)), raw(device / 1.25));
         }
     }
 

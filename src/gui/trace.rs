@@ -20,6 +20,11 @@ pub fn paint(window: &mut Window, b: Bounds<Pixels>, actions: &[Action], t0: f64
     if cols == 0 || dur <= 0.0 || actions.is_empty() {
         return;
     }
+    // Distribute the spare pixels over the same time bins. Leave gaps
+    // between bars only, so the trace reaches both ends of the timeline.
+    let scale = window.scale_factor();
+    let gap = scale.round().max(1.0) / scale;
+    let pitch = (w + gap) / cols as f32;
     let h = f32::from(b.size.height);
     let mut i = 0;
     for c in 0..cols {
@@ -43,9 +48,9 @@ pub fn paint(window: &mut Window, b: Bounds<Pixels>, actions: &[Action], t0: f64
         let (top, bot) = ((1.0 - hi / 100.0) as f32 * (h - thick), (1.0 - lo / 100.0) as f32 * (h - thick) + thick);
         quad(
             window,
-            b.origin.x + raw(c as f32 * step),
+            b.origin.x + raw(c as f32 * pitch),
             b.origin.y + raw(top),
-            raw(step - 1.0),
+            raw(pitch - gap),
             raw(bot - top),
             heat(gone / ((z - a) / 1000.0).max(1e-6)),
         );

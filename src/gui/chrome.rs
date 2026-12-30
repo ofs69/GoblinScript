@@ -19,7 +19,14 @@ use gpui::{
 use super::skin::{self, px, raw, Mark, Skin, BAR, PAD};
 
 /// One of the three at the end of the bar.
-pub const BUTTON: f32 = 44.0;
+const BUTTON: f32 = 44.0;
+
+/// The Settings card ends at the near edge of the window controls.
+/// Each button occupies its own rounded width.
+pub fn controls_width(sk: &Skin, window: &Window) -> gpui::Pixels {
+    let can = window.window_controls();
+    sk.snap(px(BUTTON)) * (1 + u8::from(can.minimize) + u8::from(can.maximize)) as f32
+}
 
 pub type Close = Rc<dyn Fn(&mut Window, &mut App)>;
 

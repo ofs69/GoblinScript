@@ -154,6 +154,21 @@ pub fn print_in(
     w
 }
 
+/// Round a moving shape's origin and size separately. Rounding both
+/// corners can change its size by a pixel as it moves.
+pub fn centered(sk: &Skin, center: Point<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
+    let (w, h) = (sk.snap(px(width)), sk.snap(px(height)));
+    let origin = point(sk.snap(center.x - w / 2.0), sk.snap(center.y - h / 2.0));
+    Bounds::new(origin, size(w, h))
+}
+
+/// Keep markers a constant width, including at the first and last frame.
+pub fn marker(window: &mut Window, sk: &Skin, b: Bounds<Pixels>, x: Pixels, width: Pixels, ink: Rgba) {
+    let width = sk.snap(width).min(b.size.width);
+    let left = sk.snap(x - width / 2.0).min(b.right() - width).max(b.left());
+    window.paint_quad(fill(Bounds::new(point(left, b.top()), size(width, b.size.height)), ink));
+}
+
 /// How wide a slider's cap and its readout are.
 const CAP: f32 = 10.0;
 const READ: f32 = 72.0;
@@ -172,41 +187,47 @@ pub fn slid(b: Bounds<Pixels>, at: Point<Pixels>) -> f64 {
 }
 
 /// A cap that is pushed: its face, a dark side below it and a lit notch.
-pub fn cap(window: &mut Window, b: Bounds<Pixels>, face: Rgba, notch: Rgba, upright: bool) {
+pub fn cap(window: &mut Window, b: Bounds<Pixels>, sk: &Skin, notch: Rgba, upright: bool) {
+    // A moving cap keeps the same width, border and centred notch everywhere.
+    // Rounding its two ends separately changes its shape as it slides.
+    let b = b.map(|d| sk.snap(d));
     let mut q = |x: Pixels, y: Pixels, w: Pixels, h: Pixels, c: Background| {
         window.paint_quad(fill(Bounds::new(point(b.origin.x + x, b.origin.y + y), size(w, h)), c));
     };
-    let (none, one) = (raw(0.0), raw(1.0));
+    let (none, one) = (raw(0.0), sk.border());
     let (w, h) = (b.size.width, b.size.height);
     let black = |a: f32| Rgba { r: 0.0, g: 0.0, b: 0.0, a };
-    q(none - one, none - one, w + one * 2.0, h + one * 2.0 + px(2.0), black(0.75).into());
-    q(none, none, w, h, sheen(face, 0.25, 0.3));
+    q(none - one, none - one, w + one * 2.0, h + one * 2.0 + sk.snap(px(2.0)), black(0.75).into());
+    q(none, none, w, h, sheen(sk.edge, 0.25, 0.3));
     q(none, none, w, one, fade(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, 0.5).into());
-    let line = px(2.0);
-    if upright {
-        q((w - line) / 2.0, px(3.0), line, h - px(6.0), notch.into());
+    let (dx, dy) = if upright {
+        (sk.snap((w - px(2.0)) / 2.0), sk.snap(px(3.0)))
     } else {
-        q(px(3.0), (h - line) / 2.0, w - px(6.0), line, notch.into());
-    }
+        (sk.snap(px(3.0)), sk.snap((h - px(2.0)) / 2.0))
+    };
+    q(dx, dy, w - dx * 2.0, h - dy * 2.0, notch.into());
 }
 
 /// A slider in its groove and the number it stands at. The groove is lit up to
 /// the cap, brighter where the number is `own`, set here and not the house's.
 pub fn slider(sk: &Skin, b: Bounds<Pixels>, share: f32, own: bool, words: String, window: &mut Window, cx: &mut App) {
     let g = groove(b);
-    let one = raw(1.0);
-    let read = Bounds::new(point(b.origin.x + b.size.width - px(READ), b.origin.y), size(px(READ), b.size.height));
-    let track = Bounds::new(point(g.origin.x, g.center().y - px(4.0)), size(g.size.width, px(8.0)));
+    let one = sk.border();
+    let read = Bounds::new(point(b.right() - sk.snap(px(READ)), b.top()), size(sk.snap(px(READ)), b.size.height));
+    // The fill and the lip start exactly inside the snapped outline.
+    let track = Bounds::new(point(g.left(), sk.snap(g.center().y - px(4.0))), size(g.size.width, sk.snap(px(8.0))));
     for well in [track, read] {
         window.paint_quad(gpui::quad(well, px(2.0), sk.shade, one, sk.edge, Default::default()));
         let lip = Bounds::new(point(well.origin.x + one, well.origin.y + one), size(well.size.width - one * 2.0, px(2.0)));
         window.paint_quad(fill(lip, Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.7 }));
     }
-    let x = (g.size.width - px(CAP)) * share;
-    let lit = Bounds::new(point(track.origin.x + one, track.origin.y + one), size(x + px(CAP / 2.0), track.size.height - one * 2.0));
+    let w = sk.snap(px(CAP));
+    let x = (g.size.width - w) * share;
+    let mut lit = track.inset(one);
+    lit.size.width = x + w / 2.0 - one;
     window.paint_quad(fill(lit, sheen(if own { sk.hi } else { sk.hi_dim }, 0.15, 0.2)));
-    let h = px(20.0);
-    cap(window, Bounds::new(point(g.origin.x + x, g.center().y - h / 2.0), size(px(CAP), h)), sk.edge, sk.ink, true);
+    let h = sk.snap(px(20.0));
+    cap(window, Bounds::new(point(g.left() + x, track.center().y - h / 2.0), size(w, h)), sk, sk.ink, true);
     let at = point(read.origin.x + read.size.width - px(6.0), b.center().y);
     print(sk, words, at, if own { sk.hi_bright } else { sk.ink }, TextAlign::Right, window, cx);
 }

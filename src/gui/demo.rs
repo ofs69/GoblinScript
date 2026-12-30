@@ -764,6 +764,7 @@ fn lamp(i: usize, n: usize, step: usize) -> f32 {
 /// no motion, and in a window nobody is in.
 pub fn wait(id: &'static str, patience: Duration, sk: &Skin, cx: &App) -> impl IntoElement + use<> {
     let (ground, edge, still) = (sk.shade, sk.edge, cx.reduce_motion());
+    let gap = sk.snap(raw(2.0));
     canvas(
         |_, _, _| {},
         move |b: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
@@ -785,16 +786,18 @@ pub fn wait(id: &'static str, patience: Duration, sk: &Skin, cx: &App) -> impl I
                 return;
             }
             window.paint_quad(gpui::quad(b, px(super::skin::ROUND), ground, raw(1.0), edge, Default::default()));
-            let b = b.inset(raw(2.0));
+            let b = b.inset(gap);
             let n = ((f32::from(b.size.width) / 10.0) as usize).max(3);
-            let (wide, h) = (b.size.width / n as f32, b.size.height / paint::COPPER.len() as f32);
+            // Only neighbours need a gap. The end lamps have the same inset.
+            let wide = (b.size.width + gap) / n as f32;
+            let h = b.size.height / paint::COPPER.len() as f32;
             let step = if still { n / 2 + 3 } else { (up.as_millis() / TICK.as_millis()) as usize };
             for i in 0..n {
                 let k = 0.13 + 0.87 * lamp(i, n, step);
                 for (row, c) in paint::COPPER.iter().enumerate() {
                     let c = lerp(rgb3(paint::WELL), rgb3(*c), k);
                     let at = point(b.origin.x + wide * i as f32, b.origin.y + h * row as f32);
-                    window.paint_quad(fill(Bounds::new(at, size(wide - raw(2.0), h)), gpui::Rgba { r: c[0], g: c[1], b: c[2], a: 1.0 }));
+                    window.paint_quad(fill(Bounds::new(at, size(wide - gap, h)), gpui::Rgba { r: c[0], g: c[1], b: c[2], a: 1.0 }));
                 }
             }
         },

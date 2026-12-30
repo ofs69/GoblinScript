@@ -13,7 +13,7 @@ use gpui::{
 
 use super::player::{self, picture, Slot};
 use super::skin::{cmd, fade, px, BAR, CTL, Cmd, Icon, FIELD, FULL, GAP, Mark, NAME, PAD, SCREEN, SIDE, Skin, Tone};
-use super::surface::{frac, groove, print, slid, slider, surface, Touch};
+use super::surface::{centered, frac, groove, marker, print, slid, slider, surface, Touch};
 use super::{act, clock, frame, hint, Screen};
 use crate::vr::{self, Clip, Config, Eye};
 use crate::{projector, t};
@@ -780,21 +780,23 @@ impl Render for AimView {
         let me = cx.entity();
         let proof = self.proving && self.proof.0.is_some();
         let img = if proof { self.proof.0.clone() } else { self.view.0.clone() };
-        let (cross, rim) = (sk.hi_bright, sk.shade);
+        let overlay = sk.clone();
         let view = move |b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let at = player::fit(b, VIEW.0 as f32 / VIEW.1 as f32);
             let Some(img) = img else { return };
             player::show(window, cx, at, img);
             let c = at.center();
-            // dark around bright: one of the two shows on any picture
-            for (long, thick, ink) in [(px(20.0), px(4.0), rim), (px(18.0), px(2.0), cross)] {
-                for (w, h) in [(long, thick), (thick, long)] {
-                    window.paint_quad(fill(Bounds::new(point(c.x - w / 2.0, c.y - h / 2.0), size(w, h)), ink));
-                }
+            // The dark rim follows the same edges as the two bright arms.
+            let bars = [centered(&overlay, c, 18.0, 2.0), centered(&overlay, c, 2.0, 18.0)];
+            for bar in bars {
+                window.paint_quad(fill(bar.dilate(overlay.snap(px(1.0))), overlay.shade));
+            }
+            for bar in bars {
+                window.paint_quad(fill(bar, overlay.hi_bright));
             }
         };
         let (img, line) = (self.pano.0.clone(), projector::outline(&cfg));
-        let (ratio, ink) = (self.eye.as_ref().map_or(1.0, |e| e.w as f32 / e.h as f32), sk.warn);
+        let (ratio, ink, rim) = (self.eye.as_ref().map_or(1.0, |e| e.w as f32 / e.h as f32), sk.warn, sk.shade);
         let pano = move |b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let at = player::fit(b, ratio);
             let Some(img) = img else { return };
@@ -830,8 +832,9 @@ impl Render for AimView {
             if let Some((start, end)) = stretch {
                 q(x(start), x(end) - x(start), fade(sk2.hi_bright, 0.25));
             }
-            for &m in &marks { q(x(m), px(1.), sk2.hi_bright); }
-            q(x(t) - px(1.0), px(3.0), sk2.hi_bright);
+            let tick = sk2.snap(px(1.0)).max(sk2.hair());
+            for &m in &marks { q(x(m), tick, sk2.hi_bright); }
+            marker(window, &sk2, b, x(t) + tick / 2.0, px(3.0), sk2.hi_bright);
         };
 
         let past = projector::past_edge(&cfg);
@@ -886,9 +889,9 @@ impl Render for AimView {
             );
             let name = sk.label(crate::lang::t(&format!("aim.{name}")));
             rack = rack.child(if short {
-                div().flex().flex_none().items_center().gap(px(GAP)).child(name.w(px(NAME)).flex_none()).child(row)
+                div().flex().flex_none().items_center().gap(px(GAP)).child(name.w(px(NAME)).flex_none()).child(row.flex_1().min_w_0())
             } else {
-                div().flex().flex_col().flex_none().gap(px(4.0)).child(name).child(row)
+                div().flex().flex_col().flex_none().gap(px(4.0)).child(name).child(row.w_full())
             });
         }
         for f in NUMS {
