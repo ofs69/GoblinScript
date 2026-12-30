@@ -8,6 +8,8 @@ def bench(name, *sequence, fixture="bench", **kw):
 
 bench("layout", "click:points bench.points=true", "click:crop bench.crop=true", "click:loud bench.loud=false",
       "click:points bench.points=false bench.crop=true", rows=ALL, fixture="bench.long", start="aligned.style=true")
+bench("speed-warning", "click:maxspeed-slide:.10 bench.near=true bench.transport%",
+      "key:ctrl-z bench.near=false bench.transport%", fixture="bench.points.fine", start="bench.near=false", rows=ALL)
 bench("resize", "resize:960x640 width=960 height=640 bench.points=true", "resize:1920x1080 width=1920 height=1080",
       "resize:1280x720 width=1280 height=720", fixture="bench.points.fine")
 bench("preview", "click:play bench.play=true", "wait:100 bench.frame=123", "wait:300 bench.frame=132",

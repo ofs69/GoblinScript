@@ -1697,7 +1697,7 @@ impl Render for Den {
                 // in a small window the bar gives way to the name
                 line(what.into(), sk.hi_bright, 160.0)
                     .child(div().w(px(180.0)).min_w(px(48.0)).child(far))
-                    .child(sk.text(format!("{:.0}%  {}", f.pct, f.eta)).flex_none().text_color(sk.ink_soft))
+                    .child(sk.number(format!("{:>3.0}%  {:<8}", f.pct, f.eta)).text_color(sk.ink_soft))
                     .children((more > 0).then(|| sk.text(t!("den.dl.more", n = more)).flex_none().text_color(sk.ink_soft)))
                     .child(sk.quiet("clear", t!("common.cancel")).on_click(act(cx, "clear")))
                     .children((more > 0).then(|| sk.quiet("clear-all", t!("den.dl.cancel.all")).on_click(act(cx, "clear-all")))),

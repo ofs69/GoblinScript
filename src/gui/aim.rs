@@ -821,6 +821,7 @@ impl Render for AimView {
         };
         let ((a, z), dur, t, sk2) = (self.range(), self.clip().dur_ms.max(1.0), self.t, sk.clone());
         let marks: Vec<_> = self.clip().cfg.shots.iter().map(|s| s.at_ms).filter(|&m| m > a && m < z).collect();
+        let has_cuts = !marks.is_empty();
         let stretch = self.stretch();
         let bar = move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
             let x = |t: f64| b.origin.x + b.size.width * (t / dur) as f32;
@@ -939,14 +940,15 @@ impl Render for AimView {
             .child(sk.label(t!("aim.angles", yaw = format!("{:.1}", cfg.aim.yaw), pitch = format!("{:.1}", cfg.aim.pitch))).text_color(sk.ink_soft));
         let toggle = |on| if on { Tone::On } else { Tone::Plain };
         let split = self.split_time().is_some();
+        let join = stretch.is_some_and(|s| s.0 > a);
         let mut row = div().flex().flex_wrap().flex_none().items_center().gap_x(px(5.)).gap_y(px(4.)).px(px(PAD))
             .py(px((BAR - CTL) / 2.)).min_h(px(BAR))
-            .child(sk.digits(clock(self.t, 2), 20.0))
+            .child(sk.digits(super::running_clock(self.t, 2, dur), 20.0))
             .child(sk.button("burst", (Icon::Play, t!("aim.burst")), if stretch.is_none() { Tone::Off } else { toggle(self.round.is_some() || self.asking == Some(Kind::Burst)) }).on_click(act(cx, "burst")).tooltip(hint::<Self>("burst", t!("aim.burst.title"))))
             .child(sk.sign("split", Icon::Split, if split { Tone::Plain } else { Tone::Off }).w(px(32.))
                 .when(split, |d| d.on_click(act(cx, "split"))).tooltip(hint::<Self>("split", t!("shot.split"))))
-            .children(stretch.filter(|s| s.0 > a).map(|_| sk.sign("join", Icon::Join, Tone::Plain).w(px(32.))
-                .on_click(act(cx, "join")).tooltip(hint::<Self>("join", t!("shot.join")))))
+            .children(has_cuts.then(|| sk.sign("join", Icon::Join, if join { Tone::Plain } else { Tone::Off }).w(px(32.))
+                .when(join, |d| d.on_click(act(cx, "join"))).tooltip(hint::<Self>("join", t!("shot.join")))))
             .children((!self.past.is_empty()).then(|| sk.sign("undo", Icon::Undo, Tone::Plain).w(px(32.))
                 .on_click(act(cx, "undo")).tooltip(hint::<Self>("undo", t!("bench.key.undo")))))
             .child(sk.sign("in", Icon::Start, Tone::Plain).w(px(32.)).on_click(act(cx, "in")).tooltip(hint::<Self>("in", t!("aim.rangein"))))

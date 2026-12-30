@@ -570,7 +570,7 @@ impl Render for Crop {
                 .when(split, |d| d.on_click(act(cx, "split"))).tooltip(hint::<Self>("split", t!("shot.split"))))
             .children((!self.past.is_empty()).then(|| sk.sign("undo", Icon::Undo, Tone::Plain).w(width)
                 .on_click(act(cx, "undo")).tooltip(hint::<Self>("undo", t!("bench.key.undo")))))
-            .child(sk.digits(clock(now, 2), 20.0).px(px(4.0)));
+            .child(sk.digits(super::running_clock(now, 2, dur), 20.0).px(px(4.0)));
         for (id, icon, label, on) in [
             ("loop", Icon::Repeat, t!("crop.loop"), self.round),
             ("goblin", Icon::Eye, t!("crop.gview"), self.goblin),

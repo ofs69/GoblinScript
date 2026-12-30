@@ -280,9 +280,20 @@ fn tip(words: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyV
 
 /// `1:02:03.456`, to as many places as asked for.
 fn clock(ms: f64, places: usize) -> String {
+    running_clock(ms, places, 0.0)
+}
+
+/// Give the playhead as many hour digits as the end of the video from the first frame.
+fn running_clock(ms: f64, places: usize, end_ms: f64) -> String {
     let ms = ms.max(0.0).round() as u64;
     let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
-    let mut out = if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") };
+    let hours = end_ms.round() as u64 / 3_600_000;
+    let mut out = if h > 0 || hours > 0 {
+        let width = hours.max(1).ilog10() as usize + 1;
+        format!("{h:0width$}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    };
     if places > 0 {
         let frac = format!("{:03}", ms % 1000);
         out.push('.');
@@ -1981,6 +1992,14 @@ mod tests {
         assert_eq!(clock(61_234.4, 3), "01:01.234");
         assert_eq!(clock(3_723_456.0, 1), "1:02:03.4");
         assert_eq!(clock(-5.0, 0), "00:00");
+    }
+
+    #[test]
+    fn playhead_width_follows_the_end_time() {
+        assert_eq!(running_clock(0., 2, 12_000.), "00:00.00");
+        assert_eq!(running_clock(3_599_999., 2, 3_600_000.), "0:59:59.99");
+        assert_eq!(running_clock(3_600_000., 2, 3_600_000.), "1:00:00.00");
+        assert_eq!(running_clock(3_600_000., 3, 36_000_000.), "01:00:00.000");
     }
 
     #[test]

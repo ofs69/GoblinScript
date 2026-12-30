@@ -183,7 +183,7 @@ crop("draw-across", "press:picture", "wait:4100 crop.shot=1", "drag:picture:.55:
 
 aim("edit-shots", "click:in", "key:right", "key:c aim.shots=2", "key:d aim.yaw=2",
     "key:right aim.one_row=true", "click:roll:.5 aim.roll>0", "key:= aim.hfov=85",
-    "key:up aim.yaw=0 aim.roll=0 aim.hfov=90", "key:down aim.yaw=2 aim.hfov=85",
+    "key:up aim.yaw=0 aim.roll=0 aim.hfov=90", "click:join aim.shots=2", "key:down aim.yaw=2 aim.hfov=85",
     "key:delete aim.shots=1 aim.yaw=0 aim.hfov=90", "click:undo aim.shots=2 aim.yaw=2", rows=ALL)
 aim("exact", "click:scrub:.25", "click:split aim.shots=2", "key:. aim.t>3000", "key:c aim.shots=3",
     "key:, aim.t=3000", "key:delete aim.shots=2", "key:ctrl-z aim.shots=3")

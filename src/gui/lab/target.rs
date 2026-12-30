@@ -296,6 +296,12 @@ impl Target {
             }
         }
         v["aligned"] = alignment(w.scale_factor());
+        if v["place"] == "bench" {
+            BOUNDS.with_borrow(|b| {
+                v["bench"]["near"] = json!(b.contains_key("near"));
+                v["bench"]["transport"] = json!(["play", "speed", "travel", "points"].map(|id| b.get(id).copied()));
+            });
+        }
         if v["place"] == "crop" {
             // The scrub bar ends at the shot panel. Keep the entire toggle
             // to the left of both the panel and its acceptance button.

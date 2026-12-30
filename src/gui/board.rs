@@ -239,6 +239,11 @@ impl Board {
             .unwrap_or_else(|| word(st.phase.key()))
     }
 
+    // Reserve the same six monospace cells (999.9×) even before the first sample.
+    fn speed_reading(rate: &str) -> String {
+        format!("{rate:>6}")
+    }
+
     fn speed(st: &JobState) -> Option<String> {
         match st.speed() {
             Some(x) if x > 0.0 && x < 0.05 => Some("<0.1×".into()),
@@ -306,7 +311,7 @@ impl Board {
         if let Some(rate) = speed.as_ref() {
             let (label, detail) = if phase == Phase::Working {
                 let progress = st.stage_fraction().filter(|_| st.dur_ms > 0.0)
-                    .map(|f| format!("{} / {}", clock(f * st.dur_ms, 0), clock(st.dur_ms, 0)));
+                    .map(|f| format!("{} / {}", super::running_clock(f * st.dur_ms, 0, st.dur_ms), clock(st.dur_ms, 0)));
                 (t!("board.speed.stage"), progress)
             } else {
                 let elapsed = (st.took_s >= 1.0).then(|| t!("board.ready.facts", t = clock(st.took_s * 1000.0, 0)));
@@ -314,7 +319,7 @@ impl Board {
             };
             col = col.child(
                 div().measured("speed").flex().flex_none().items_center().gap(px(GAP))
-                    .child(sk.digits(rate.clone(), 16.0)).child(sk.label(label).flex_1())
+                    .child(sk.digits(Self::speed_reading(rate), 16.0)).child(sk.label(label).flex_1())
                     .children(detail.map(|s| sk.number(s).text_color(sk.ink_soft))),
             );
         }
@@ -580,7 +585,7 @@ impl Board {
             .child(lane)
             .children(Self::speed(&st).map(|s| {
                 let title = if phase == Phase::Working { t!("board.speed.stage") } else { t!("board.speed.overall") };
-                sk.number(s).measured(("speed", i)).text_color(Self::colour(sk, phase)).tooltip(tip(title))
+                sk.number(Self::speed_reading(&s)).measured(("speed", i)).text_color(Self::colour(sk, phase)).tooltip(tip(title))
             }))
             .child(end);
         drop(st);
@@ -724,3 +729,12 @@ impl Render for Board {
 
 #[cfg(feature = "ui-lab")]
 include!("lab/board.rs");
+
+#[test]
+fn speed_keeps_its_column_from_the_first_sample() {
+    for rate in ["—", "<0.1×", "9.9×", "10.0×", "100.0×", "999.9×"] {
+        let reading = Board::speed_reading(rate);
+        assert_eq!(reading.chars().count(), 6);
+        assert_eq!(reading.trim_start(), rate);
+    }
+}

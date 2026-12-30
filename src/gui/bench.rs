@@ -1440,8 +1440,10 @@ impl Bench {
         let playing = p.is_some_and(|p| p.playing());
         let rate = p.map_or(1.0, |p| p.rate());
         let l = self.look.as_ref();
+        let end = l.map_or(0.0, |l| l.t0 + l.dur);
         // where the window is narrow the switches go on a line of their own
-        let mut row = div().flex().flex_wrap().flex_none().items_center().gap_x(px(GAP)).gap_y(px(4.0)).px(px(PAD)).py(px((BAR - CTL) / 2.0)).min_h(px(BAR))
+        let gap = if self.points { 6.0 } else { GAP };
+        let mut row = div().flex().flex_wrap().flex_none().items_center().gap_x(px(gap)).gap_y(px(4.0)).px(px(PAD)).py(px((BAR - CTL) / 2.0)).min_h(px(BAR))
             .child(sk.sign("prev", Mark::Back, Tone::Plain).on_click(act(cx, "prev")).tooltip(hint::<Self>("prev", t!("bench.key.reversal"))))
             .child(
                 sk.sign("play", if playing { Mark::Stop } else { Mark::Right }, Tone::Go)
@@ -1449,8 +1451,8 @@ impl Bench {
                     .tooltip(hint::<Self>("play", t!("bench.key.play"))),
             )
             .child(sk.sign("next", Mark::Forward, Tone::Plain).on_click(act(cx, "next")).tooltip(hint::<Self>("next", t!("bench.key.reversal"))))
-            .child(sk.digits(clock(now, 3), 20.0).pl(px(4.0)))
-            .child(sk.label(format!("/ {}", clock(l.map_or(0.0, |l| l.t0 + l.dur), 0))).pr(px(GAP)));
+            .child(sk.digits(super::running_clock(now, 3, end), 20.0).pl(px(4.0)))
+            .child(sk.label(format!("/ {}", clock(end, 0))).when(!self.points, |d| d.pr(px(GAP))));
         const RATES: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
         // slowed down is said wherever it was asked for
         let rates = (self.points || (rate - 1.0).abs() > 1e-6).then(|| sk.choice(
@@ -1470,16 +1472,24 @@ impl Bench {
             ("loud", (if self.loud { Icon::Loud } else { Icon::Mute }, t!("bench.sound")), self.loud, true),
             ("crop", (Icon::Crop, t!("bench.crop")), self.crop, self.points || self.crop),
         ] {
-            row = row.children(shown.then(|| sk.check(id, words, on).ml(px(GAP)).on_click(act(cx, id))));
+            row = row.children(shown.then(|| sk.check(id, words, on).when(!self.points, |d| d.ml(px(GAP))).on_click(act(cx, id))));
         }
-        // three figures, as in the list, so that nothing moves while it plays
+        // A 100-position move in one millisecond needs six digits. Pad after
+        // the units with digit-width spaces so the label stays next to the value.
+        let reading = |key, value: f64| {
+            let n = format!("{value:03.0}");
+            let mut s = t!(key, n = n);
+            s.extend((n.len()..6).map(|_| '\u{2007}'));
+            s
+        };
         let limit = limit(&self.script().desk.lock().unwrap().take.params);
         let going = l.filter(|_| self.points).map(|l| (pace(&l.actions, now), travel(&l.actions, now - 1000.0, now)));
         let near = going.zip(limit).is_some_and(|(g, limit)| g.0 >= limit);
-        let figure = |id: &'static str, s: String, help: &'static str| sk.label(s).measured(id).flex_none().ml(px(GAP)).tooltip(tip(help));
-        row.children(going.map(|g| figure("speed", t!("bench.speed", n = format!("{:03.0}", g.0)), t!("bench.speed.title")).when(near, |d| d.text_color(sk.warn))))
-            .children(going.map(|g| figure("travel", t!("bench.travel", n = format!("{:03.0}", g.1)), t!("bench.travel.title"))))
-            .children(near.then(|| figure("near", t!("bench.nearlimit").to_string(), t!("bench.nearlimit.title")).text_color(sk.warn)))
+        let figure = |id: &'static str, s: String, help: &'static str| sk.label(s).measured(id).tooltip(tip(help));
+        row.children(going.map(|g| figure("speed", reading("bench.speed", g.0), t!("bench.speed.title")).when(near, |d| d.text_color(sk.warn))))
+            .children(going.map(|g| figure("travel", reading("bench.travel", g.1), t!("bench.travel.title"))))
+            .children(going.zip(limit).map(|_| figure("near", t!("bench.nearlimit").to_string(), t!("bench.nearlimit.title"))
+                .text_color(sk.warn).when(!near, |d| d.invisible())))
             .child(div().flex_1())
             .child(sk.check("points", t!("bench.points"), self.points).on_click(act(cx, "points")).tooltip(hint::<Self>("points", t!("bench.points.title"))))
     }
@@ -1816,7 +1826,7 @@ impl Bench {
             .child(sk.bold(sk.text(self.script().name.clone())).flex_1().min_w_0().overflow_hidden().text_ellipsis())
             .children(self.styler.busy().then(|| div().w(px(80.0)).child(demo::wait("styling", Duration::from_millis(250), sk, cx))))
             .children(edited.then(|| sk.label(t!("bench.edits")).text_color(sk.warn)))
-            .children(self.points.then(|| sk.label(t!("bench.conf", pct = sure.unwrap_or_else(|| "--".into())))))
+            .children(self.points.then(|| sk.label(t!("bench.conf", pct = format!("{:\u{2007}>4}", sure.as_deref().unwrap_or("--"))))))
             .children(self.points.then(|| sk.label(t!("bench.actions", n = n)).pl(px(GAP)).text_color(sk.ink_soft)))
     }
 }
