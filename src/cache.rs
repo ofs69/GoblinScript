@@ -98,6 +98,12 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// What the folder of a video is called: its fingerprint, and the view where it
+/// is drafted through one.
+pub fn dir_name(print: &str, vr: Option<&crate::vr::Config>, fps: f64) -> String {
+    vr.map_or_else(|| print.to_string(), |v| format!("{print}-{}", v.key(fps)))
+}
+
 pub struct Cache {
     pub dir: PathBuf,
 }
@@ -109,12 +115,7 @@ impl Cache {
     /// changes every pixel the encoder will see, so it has to get its own
     /// working directory rather than silently reuse a transcode of the old aim.
     pub fn open(root: &Path, video: &Path, vr: Option<&crate::vr::Config>, fps: f64) -> Result<Self> {
-        let mut key = fingerprint(video)?;
-        if let Some(v) = vr {
-            key.push('-');
-            key.push_str(&v.key(fps));
-        }
-        let dir = root.join(key);
+        let dir = root.join(dir_name(&fingerprint(video)?, vr, fps));
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("could not create the cache dir {}", dir.display()))?;
         if let Some(n) = video.file_name() {

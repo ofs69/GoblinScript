@@ -67,7 +67,9 @@ impl Job {
 pub struct Prefetch {
     /// `None` when prefetching is off (`--no-transcode`: there is no transcode
     /// to run ahead) or when nothing is in flight.
-    job: Mutex<Option<(PathBuf, Job)>>,
+    /// The video, and the file its head start writes: a VR video aimed anew
+    /// since then wants another one.
+    job: Mutex<Option<(PathBuf, PathBuf, Job)>>,
     enabled: bool,
     /// The run's decode dial, so a head start and the stage it stands in for
     /// are the same pass -- and land on the same cache entry either way.
@@ -99,7 +101,9 @@ impl Prefetch {
             return;
         }
         let mut slot = self.job.lock().unwrap();
-        if slot.is_some() {
+        // one that finished and was never claimed, because its video was
+        // stopped or aimed anew, does not stand in the way of the next
+        if slot.as_ref().is_some_and(|(_, _, job)| !job.handle.is_finished()) {
             return;
         }
         let cache = match Cache::open(cache_root, video, vr, man.grid_fps) {
@@ -113,6 +117,7 @@ impl Prefetch {
         if norm.exists() {
             return;
         }
+        let target = norm.clone();
         let progress = Arc::new(AtomicU64::new(0));
 
         let p = progress.clone();
@@ -135,23 +140,28 @@ impl Prefetch {
         });
         *slot = Some((
             video.to_path_buf(),
+            target,
             Job { progress, handle },
         ));
     }
 
-    /// Take the in-flight head start if it is for `video`.
+    /// Take the in-flight head start if it is for `video` and writes `norm`.
     ///
     /// A job for some OTHER video is left alone: it was started for a video
     /// still ahead in the batch, and claiming it here would be a bug, not a
-    /// cleanup.
-    pub fn claim(&self, video: &Path) -> Option<Job> {
+    /// cleanup. So is one for another view of this video, whose file is not
+    /// the one the draft is about to read.
+    pub fn claim(&self, video: &Path, norm: &Path) -> Option<Job> {
         let mut slot = self.job.lock().unwrap();
         match slot.as_ref() {
-            Some((v, _)) if v == video => slot.take().map(|(_, j)| j),
+            Some((v, n, _)) if v == video && n == norm => slot.take().map(|(_, _, j)| j),
             _ => None,
         }
     }
 }
+
+#[cfg(test)]
+const NORM: &str = "view/norm.mp4";
 
 #[cfg(test)]
 impl Prefetch {
@@ -175,6 +185,7 @@ impl Prefetch {
         });
         *slot = Some((
             video.to_path_buf(),
+            NORM.into(),
             Job { progress, handle },
         ));
     }
@@ -192,7 +203,7 @@ impl Drop for Prefetch {
     /// this join is the few hundred milliseconds it takes that loop to notice,
     /// kill its child and delete the half-written file.
     fn drop(&mut self) {
-        if let Some((_, job)) = self.job.lock().unwrap().take() {
+        if let Some((_, _, job)) = self.job.lock().unwrap().take() {
             let _ = job.handle.join();
         }
     }
@@ -210,10 +221,20 @@ mod tests {
     fn a_job_is_only_claimed_by_its_own_video() {
         let pf = Prefetch::new(true, crate::ffmpeg::HwAccel::Off);
         pf.park(Path::new("b.mp4"), 0);
-        assert!(pf.claim(Path::new("a.mp4")).is_none(), "claimed the wrong video");
-        assert!(pf.claim(Path::new("b.mp4")).is_some());
+        assert!(pf.claim(Path::new("a.mp4"), Path::new(NORM)).is_none(), "claimed the wrong video");
+        assert!(pf.claim(Path::new("b.mp4"), Path::new(NORM)).is_some());
         // and once taken it is gone, so a second video cannot claim it again
-        assert!(pf.claim(Path::new("b.mp4")).is_none());
+        assert!(pf.claim(Path::new("b.mp4"), Path::new(NORM)).is_none());
+    }
+
+    // Aimed anew after its head start began, a video reads another file. Handing
+    // it the old view's job left the draft without a normalized copy at all.
+    #[test]
+    fn a_job_for_another_view_is_not_claimed() {
+        let pf = Prefetch::new(true, crate::ffmpeg::HwAccel::Off);
+        pf.park(Path::new("b.mp4"), 0);
+        assert!(pf.claim(Path::new("b.mp4"), Path::new("other/norm.mp4")).is_none());
+        assert!(pf.claim(Path::new("b.mp4"), Path::new(NORM)).is_some());
     }
 
     // One video ahead, never more: a second start while one is in flight must
@@ -223,8 +244,8 @@ mod tests {
         let pf = Prefetch::new(true, crate::ffmpeg::HwAccel::Off);
         pf.park(Path::new("b.mp4"), 0);
         pf.park_if_free(Path::new("c.mp4"));
-        assert!(pf.claim(Path::new("c.mp4")).is_none(), "c displaced b");
-        assert!(pf.claim(Path::new("b.mp4")).is_some());
+        assert!(pf.claim(Path::new("c.mp4"), Path::new(NORM)).is_none(), "c displaced b");
+        assert!(pf.claim(Path::new("b.mp4"), Path::new(NORM)).is_some());
     }
 
     // Waiting reports how long the caller actually waited, which is what the
@@ -235,7 +256,7 @@ mod tests {
         let pf = Prefetch::new(true, crate::ffmpeg::HwAccel::Off);
         pf.park(Path::new("b.mp4"), 0);
         std::thread::sleep(Duration::from_millis(120));
-        let waited = pf.claim(Path::new("b.mp4")).unwrap().wait(|_| {}).unwrap();
+        let waited = pf.claim(Path::new("b.mp4"), Path::new(NORM)).unwrap().wait(|_| {}).unwrap();
         assert!(waited < Duration::from_millis(100), "waited {waited:?}");
     }
 
@@ -247,6 +268,6 @@ mod tests {
         let file = crate::bundle::BundleFile::parse(include_bytes!("../tests/fixtures/manifest.json")).unwrap();
         let man = file.resolve(&file.default).unwrap();
         pf.start(Path::new("b.mp4"), Path::new("."), &man, None);
-        assert!(pf.claim(Path::new("b.mp4")).is_none());
+        assert!(pf.claim(Path::new("b.mp4"), Path::new(NORM)).is_none());
     }
 }

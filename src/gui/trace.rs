@@ -12,6 +12,15 @@ use super::bench::{heat, quad};
 use super::skin::{raw, zoom};
 use crate::style::{level_at, Action};
 
+/// The edges of `n` bars between two device pixels. They reach both ends, every
+/// gap is `gap` wide, and the spare pixels go to whole bars: a fraction would
+/// round a gap away here and there and run two bars into one.
+fn bars(from: i32, to: i32, n: usize, gap: i32) -> Vec<(i32, i32)> {
+    let whole = i64::from(to - from + gap);
+    let at = |c: usize| from + (whole * c as i64 / n as i64) as i32;
+    (0..n).map(|c| (at(c), (at(c + 1) - gap).max(at(c)))).collect()
+}
+
 /// Paint the line between `t0` and `t0 + dur` over the whole of `b`.
 pub fn paint(window: &mut Window, b: Bounds<Pixels>, actions: &[Action], t0: f64, dur: f64) {
     let w = f32::from(b.size.width).max(1.0);
@@ -20,14 +29,12 @@ pub fn paint(window: &mut Window, b: Bounds<Pixels>, actions: &[Action], t0: f64
     if cols == 0 || dur <= 0.0 || actions.is_empty() {
         return;
     }
-    // Distribute the spare pixels over the same time bins. Leave gaps
-    // between bars only, so the trace reaches both ends of the timeline.
     let scale = window.scale_factor();
-    let gap = scale.round().max(1.0) / scale;
-    let pitch = (w + gap) / cols as f32;
+    let left = f32::from(b.origin.x);
+    let edges = bars((left * scale).round() as i32, ((left + w) * scale).round() as i32, cols, scale.round().max(1.0) as i32);
     let h = f32::from(b.size.height);
     let mut i = 0;
-    for c in 0..cols {
+    for (c, &(from, to)) in edges.iter().enumerate() {
         let (a, z) = (t0 + dur * c as f64 / cols as f64, t0 + dur * (c + 1) as f64 / cols as f64);
         while i < actions.len() && (actions[i].at as f64) < a {
             i += 1;
@@ -48,9 +55,9 @@ pub fn paint(window: &mut Window, b: Bounds<Pixels>, actions: &[Action], t0: f64
         let (top, bot) = ((1.0 - hi / 100.0) as f32 * (h - thick), (1.0 - lo / 100.0) as f32 * (h - thick) + thick);
         quad(
             window,
-            b.origin.x + raw(c as f32 * pitch),
+            raw(from as f32 / scale),
             b.origin.y + raw(top),
-            raw(pitch - gap),
+            raw((to - from) as f32 / scale),
             raw(bot - top),
             heat(gone / ((z - a) / 1000.0).max(1e-6)),
         );
@@ -107,4 +114,26 @@ pub fn trace(actions: Arc<Vec<Action>>, dur_ms: Option<f64>) -> impl IntoElement
             paint(window, b, &actions, 0.0, dur);
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bars;
+
+    #[test]
+    fn no_two_bars_run_into_each_other() {
+        for (scale, step) in [(1.0f32, 3.0f32), (1.25, 3.0), (1.5, 3.0), (2.0, 3.0), (1.0, 2.0)] {
+            let gap = scale.round() as i32;
+            for w in 40..900 {
+                let n = (w as f32 / step) as usize;
+                let (from, to) = (17, 17 + (w as f32 * scale).round() as i32);
+                let b = bars(from, to, n, gap);
+                assert_eq!((b.len(), b[0].0, b[n - 1].1), (n, from, to));
+                assert!(b.windows(2).all(|p| p[1].0 - p[0].1 == gap), "{w} at {scale}");
+                let wide = b.iter().map(|b| b.1 - b.0);
+                let (lo, hi) = (wide.clone().min().unwrap(), wide.max().unwrap());
+                assert!(lo >= 1 && hi - lo <= 1, "{w} at {scale}: {lo} to {hi}");
+            }
+        }
+    }
 }

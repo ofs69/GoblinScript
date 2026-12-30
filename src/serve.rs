@@ -823,7 +823,7 @@ fn aim(s: &Session, cache_root: &std::path::Path, fps: f64) -> Result<Option<vr:
     s.waiting("console.stage.vr");
     let mut done = gui::aim(vec![need.clip], fps)?;
     let cfg = done.pop().map(|c| c.cfg).context("the aiming window returned no clip")?;
-    anyhow::ensure!(cfg.answered(), "waiting for the VR view");
+    anyhow::ensure!(cfg.answered(), "the view of this video was put off -- start a new session to aim it");
     let info = if cfg.skip {
         "not VR".to_string()
     } else {

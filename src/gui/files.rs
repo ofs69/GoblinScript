@@ -7,7 +7,7 @@
 //! nothing in the queue belongs to. What else lies in the root -- the queue, the
 //! aims -- is not a working file and is never counted or deleted here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -94,11 +94,18 @@ pub struct Census {
     pub items: Vec<Item>,
     /// What is left on the disk they are on.
     pub free: Option<u64>,
+    /// What each folder takes, by its name: one view of a video is no use to
+    /// another.
+    dirs: HashMap<String, u64>,
 }
 
 impl Census {
     pub fn take(lots: Vec<Lot>, whose: &Whose, free: Option<u64>, now: SystemTime) -> Census {
         let mut items: Vec<Item> = Vec::new();
+        let dirs = lots
+            .iter()
+            .filter_map(|l| Some((l.dir.file_name()?.to_str()?.to_string(), l.bytes)))
+            .collect();
         // the small print of a video whose space was freed is not worth a line
         for l in lots.into_iter().filter(|l| l.bytes > 0) {
             let kind = whose.kind(&l, now);
@@ -112,7 +119,7 @@ impl Census {
             }
         }
         items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.print.cmp(&b.print)));
-        Census { items, free }
+        Census { items, free, dirs }
     }
 
     pub fn pile(&self, kind: Kind) -> Pile {
@@ -124,7 +131,12 @@ impl Census {
         self.items.iter().map(|i| i.bytes).sum()
     }
 
-    /// What one video takes.
+    /// What one folder takes.
+    pub fn folder(&self, name: &str) -> u64 {
+        self.dirs.get(name).copied().unwrap_or(0)
+    }
+
+    /// What one video takes, all of its views together.
     pub fn of(&self, print: &str) -> u64 {
         self.items.iter().filter(|i| i.print == print).map(|i| i.bytes).sum()
     }
@@ -289,6 +301,8 @@ mod tests {
         // a second view of the first video
         lots.push(lot(1, 1, 9, true, now));
         let first = lots[0].print.clone();
+        let view = format!("{first}-0123456789ab");
+        lots.last_mut().unwrap().dir = view.clone().into();
         let c = Census::take(lots, &whose(&[1], &[5]), None, now);
         let pile = |videos, gb: u64| Pile { videos, bytes: gb * 1_000_000_000 };
         assert_eq!(c.pile(Kind::Queue), pile(1, 5));
@@ -297,6 +311,8 @@ mod tests {
         assert_eq!(c.pile(Kind::Recent), pile(1, 1));
         assert_eq!(c.total(), 17_000_000_000);
         assert_eq!(c.of(&first), 5_000_000_000);
+        assert_eq!((c.folder(&first), c.folder(&view)), (4_000_000_000, 1_000_000_000));
+        assert_eq!(c.folder(&format!("{first}-ffffffffffff")), 0, "a view nobody drafted yet");
         assert!(c.items.windows(2).all(|w| w[0].bytes >= w[1].bytes));
     }
 

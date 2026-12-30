@@ -53,6 +53,27 @@ pub fn have_tools() -> Result<Option<String>> {
     Ok(version)
 }
 
+/// The option that reads a video filter from a file. ffmpeg 7.0 brought
+/// `-/filter:v`, and later releases dropped `-filter_script:v`: Ubuntu 24.04
+/// ships 6.1, which knows only the old one.
+fn filter_file_option() -> &'static str {
+    static OPTION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    OPTION.get_or_init(|| {
+        let out = crate::proc::command("ffmpeg").arg("-version").stderr(Stdio::null()).output();
+        filter_file_option_of(&out.map(|o| o.stdout).unwrap_or_default())
+    })
+}
+
+/// Read off the library's version, which git builds carry as well. The ones
+/// between the two releases take either option.
+fn filter_file_option_of(stdout: &[u8]) -> &'static str {
+    let old = String::from_utf8_lossy(stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("libavfilter")?.trim_start().split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|major| major < 10);
+    if old { "-filter_script:v" } else { "-/filter:v" }
+}
+
 /// ffmpeg's version as a short string ("7.1"), for the startup report. Purely
 /// informational: `None` on anything unexpected, and no caller treats that as
 /// an error -- `have_tools` is what decides whether ffmpeg is usable.
@@ -558,7 +579,7 @@ fn run_transcode(
     let _cleanup = long.then(|| FilterFile(script.clone()));
     if long {
         std::fs::write(&script, &vf)?;
-        cmd.arg("-/filter:v").arg(&script);
+        cmd.arg(filter_file_option()).arg(&script);
     } else {
         cmd.args(["-vf", &vf]);
     }
@@ -897,6 +918,17 @@ mod tests {
     use super::{deep_pix_fmt, ffmpeg_failure, Source, norm_filter, strip_addr, HW_BACKENDS, Decoder, HwAccel, SegmentedDecoder};
     use crate::bundle::Transcode;
     use std::path::{Path, PathBuf};
+
+    /// The first line is what 6.1.1 prints, and the last one 9.1.
+    #[test]
+    fn a_filter_file_is_named_the_way_this_ffmpeg_knows() {
+        let of = |line: &str| super::filter_file_option_of(format!("ffmpeg version x\nlibavutil 1. 2.3\n{line}\n").as_bytes());
+        assert_eq!(of("libavfilter     9. 12.100 /  9. 12.100"), "-filter_script:v");
+        assert_eq!(of("libavfilter     7.110.100 /  7.110.100"), "-filter_script:v");
+        assert_eq!(of("libavfilter    10.  1.100 / 10.  1.100"), "-/filter:v");
+        assert_eq!(of("libavfilter    12.  8.100 / 12.  8.100"), "-/filter:v");
+        assert_eq!(of(""), "-/filter:v");
+    }
 
     fn first_dims(report: &str) -> Option<(usize, usize)> {
         super::picture(&serde_json::from_str(report).ok()?).map(|(_, dims)| dims)

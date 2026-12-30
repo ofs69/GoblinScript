@@ -105,7 +105,8 @@ impl Editor {
             self.segs.iter().zip(&self.was).any(|(a, b)| a.0 != b.0 || !same(a.1, b.1))
     }
 
-    /// A subpixel drag can be worth saving without invalidating the script.
+    /// Whether the encoder would see other pixels or cuts. A subpixel drag does
+    /// not change them, and is not worth a new draft.
     pub fn redraft(&self, dims: Option<(usize, usize)>) -> bool {
         let Some((w, h)) = dims else { return self.changed() };
         let pixels = |r| crate::autocrop::crop_arg(r, w, h);

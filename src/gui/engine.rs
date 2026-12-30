@@ -176,6 +176,9 @@ pub struct JobState {
     /// The rects somebody drew before putting the check off.
     drawn: Option<ParkedCrop>,
     pub cfg: Option<vr::Config>,
+    /// `cfg` is somebody's answer in this session, and the next draft uses it as
+    /// it is: `--vr` does not ask again, and `--no-vr` does not drop it.
+    chosen: bool,
     source_ms: f64,
     pub opts: Opts,
     pub began: Option<Instant>,
@@ -683,6 +686,7 @@ impl Engine {
                 settled: false,
                 drawn: None,
                 cfg: None,
+                chosen: false,
                 source_ms: 0.,
                 opts,
                 began: None,
@@ -897,7 +901,7 @@ impl Engine {
         }
         vr::save(&clip.sidecar, &clip.cfg)?;
         let mut st = j.st.lock().unwrap();
-        st.cfg = Some(clip.cfg.clone());
+        (st.cfg, st.chosen) = (Some(clip.cfg.clone()), true);
         if changed {
             st.opts.vr = false;
             st.settled = false;
@@ -920,17 +924,21 @@ impl Engine {
         Ok(changed)
     }
 
-    /// Draft a finished one again, through another crop.
+    /// Draft a finished one again, through another crop. Without `redraft` the
+    /// new rects cut out the same pixels, and the old ones stay: the latents on
+    /// disk go by them, and another number would have them encoded again.
     pub fn recrop(&self, id: u64, ask: &cropedit::Ask, plan: &autocrop::Plan, redraft: bool) -> Result<()> {
         let Some(j) = self.job(id) else { return Ok(()) };
-        let b = self.bundle().ok_or_else(|| anyhow::anyhow!("the model is still loading"))?;
-        if redraft { self.protect(&j, &b)?; }
-        autocrop::write_cached(&ask.dir, &b.manifest, plan, ask.gamma)?;
         if !redraft { return Ok(()); }
+        let b = self.bundle().ok_or_else(|| anyhow::anyhow!("the model is still loading"))?;
+        self.protect(&j, &b)?;
+        autocrop::write_cached(&ask.dir, &b.manifest, plan, ask.gamma)?;
         {
             let mut st = j.st.lock().unwrap();
             (st.opts.autocrop, st.opts.vr, st.unchecked) = (true, false, false);
             st.settled = true;
+            // the crop was drawn on this view's picture
+            st.chosen = st.cfg.is_some();
         }
         self.redraft(&j);
         Ok(())
@@ -970,7 +978,7 @@ impl Engine {
                 st.source_ms = clip.dur_ms;
                 st.dur_ms = spanned(&clip.cfg, clip.dur_ms);
                 st.opts.vr = false;
-                (st.cfg, st.aim) = (Some(clip.cfg), None);
+                (st.cfg, st.aim, st.chosen) = (Some(clip.cfg), None, true);
                 st.phase = Phase::Waiting;
                 self.end_rest();
             }
@@ -1354,7 +1362,10 @@ impl Engine {
         for j in self.jobs() {
             let st = j.st.lock().unwrap();
             if !st.phase.over() {
-                let has = st.print.as_ref().map_or(0, |p| c.of(p));
+                // only the folder it will be drafted in: the files of another
+                // view are of no use to this one
+                let view = st.cfg.as_ref().or(st.aim.as_ref().map(|a| &a.cfg)).filter(|v| !v.skip);
+                let has = st.print.as_ref().map_or(0, |p| c.folder(&crate::cache::dir_name(p, view, m.grid_fps)));
                 need += (st.dur_ms / 1000.0 * rate - has as f64).max(0.0);
             }
         }
@@ -1482,7 +1493,10 @@ impl Engine {
                 }
             };
             self.catch_up();
-            let opts = next.st.lock().unwrap().opts.clone();
+            let (opts, chosen) = {
+                let st = next.st.lock().unwrap();
+                (st.opts.clone(), st.cfg.clone().filter(|_| st.chosen))
+            };
             let cli = self.cli_for(&next.video, &opts);
             let mut found = (Phase::Waiting, None, None);
             let mut long = 0.0;
@@ -1492,16 +1506,8 @@ impl Engine {
                 found.0 = Phase::Failed;
             } else if will_skip(&cli, &next.video) {
                 found.0 = Phase::Skipped;
-            } else if !cli.no_vr {
-                let (duration, need) = vr_need(&next.video, &self.0.root, opts.vr, cli.vr);
-                long = duration;
-                if let Some(n) = need {
-                    if n.fresh || opts.vr || cli.vr {
-                        found = (Phase::NeedsAim, Some(n.clip), None);
-                    } else {
-                        found.2 = Some(n.clip.cfg);
-                    }
-                }
+            } else {
+                (long, found) = self.view_for(&cli, &next.video, opts.vr, chosen);
             }
             if found.0 == Phase::Waiting || found.0.needs_you() {
                 // the file may be another one than the last time
@@ -1528,6 +1534,24 @@ impl Engine {
             }
             self.touch();
         }
+    }
+
+    /// How long a video runs, where that was read, and whether it waits for its
+    /// view or goes on with one. `chosen` is what somebody answered already.
+    #[allow(clippy::type_complexity)]
+    fn view_for(
+        &self, cli: &Cli, video: &Path, marked: bool, chosen: Option<vr::Config>,
+    ) -> (f64, (Phase, Option<vr::Clip>, Option<vr::Config>)) {
+        if cli.no_vr {
+            return (0.0, (Phase::Waiting, None, chosen));
+        }
+        let force = cli.vr && chosen.is_none();
+        let (long, need) = vr_need(video, &self.0.root, marked, force);
+        (long, match need {
+            Some(n) if n.fresh || marked || force => (Phase::NeedsAim, Some(n.clip), None),
+            Some(n) => (Phase::Waiting, None, Some(n.clip.cfg)),
+            None => (Phase::Waiting, None, None),
+        })
     }
 
     /// There is a question. One cue calls for all that are open.
@@ -2199,6 +2223,95 @@ mod tests {
 
     /// A queue over a folder of its own, with a video and working files for each
     /// name, all of them made by this queue.
+    /// `--vr` asks about a video until somebody has answered, and `--no-vr` keeps
+    /// a view that was chosen in this session all the same.
+    #[test]
+    fn a_chosen_view_is_not_asked_for_again() {
+        let (e, root) = with_files("chosen", &["a.mp4"]);
+        let video = e.jobs()[0].video.clone();
+        let mut view = vr::Config { touched: true, ..Default::default() };
+        view.aim.yaw = 30.0;
+        vr::save(&vr::sidecar_path(&root, &video).unwrap(), &view).unwrap();
+        let ask = |flag: &str, chosen: Option<&vr::Config>| {
+            let cli = Cli::parse_from(["goblinscript", flag]);
+            let (_, (phase, _, cfg)) = e.view_for(&cli, &video, false, chosen.cloned());
+            (phase, cfg.map(|c| c.aim.yaw))
+        };
+        assert_eq!(ask("--vr", None), (Phase::NeedsAim, None));
+        assert_eq!(ask("--vr", Some(&view)), (Phase::Waiting, Some(30.0)));
+        assert_eq!(ask("--no-vr", None), (Phase::Waiting, None));
+        assert_eq!(ask("--no-vr", Some(&view)), (Phase::Waiting, Some(30.0)));
+        // changing the view is such an answer
+        let j = e.jobs()[0].clone();
+        assert!(!j.st.lock().unwrap().chosen);
+        e.reaim(&j, &vr::Clip {
+            name: j.name.clone(), src: video.clone(), sidecar: vr::sidecar_path(&root, &video).unwrap(),
+            cfg: view, dur_ms: 1000.0, src_w: 0, src_h: 0,
+        }).unwrap();
+        assert!(j.st.lock().unwrap().chosen);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The files of the old view are no use to the new one, so they do not count
+    /// towards the space it needs.
+    #[cfg(feature = "ui-lab")]
+    #[test]
+    fn a_new_view_needs_space_of_its_own() {
+        let (e, root) = with_files("space", &["a.mp4"]);
+        *e.0.goblin.lock().unwrap() = Goblin::Up(Arc::new(Bundle::lab()));
+        let j = e.jobs()[0].clone();
+        let print = crate::cache::fingerprint(&j.video).unwrap();
+        let old = vr::Config { touched: true, ..Default::default() };
+        let mut new = old.clone();
+        new.aim.yaw = 30.0;
+        let dir = root.join(crate::cache::dir_name(&print, Some(&old), e.fps()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("latents.i8"), vec![0u8; 1 << 20]).unwrap();
+        *e.0.census.lock().unwrap() =
+            Census::take(files::lots(&root), &files::Whose::default(), Some(100), std::time::SystemTime::now());
+        let with = |cfg: &vr::Config| {
+            let mut st = j.st.lock().unwrap();
+            (st.phase, st.dur_ms, st.print) = (Phase::Waiting, 10.0, Some(print.clone()));
+            st.cfg = Some(cfg.clone());
+            drop(st);
+            e.short_of_space(0.0).is_some()
+        };
+        assert!(!with(&old));
+        assert!(with(&new));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The latents on disk go by the numbers of the crop, so one that cuts out
+    /// the same pixels leaves the plan as it is.
+    #[cfg(feature = "ui-lab")]
+    #[test]
+    fn a_subpixel_crop_keeps_the_encoded_plan() {
+        let (e, root) = with_files("subpixel", &["a.mp4"]);
+        let b = Arc::new(Bundle::lab());
+        *e.0.goblin.lock().unwrap() = Goblin::Up(b.clone());
+        let j = e.jobs()[0].clone();
+        let mut plan = autocrop::Plan {
+            shots: Default::default(), auto: vec![(0, (0.1, 0.1, 0.7, 0.7))],
+            segs: vec![(0, (0.1, 0.1, 0.7, 0.7))], manual: false,
+            grid: b.manifest.grid, escape_share: 0., placed: 0,
+        };
+        plan.prepare(&[], vec![]);
+        autocrop::write_cached(&root, &b.manifest, &plan, 1.).unwrap();
+        let ask = cropedit::Ask {
+            name: "a".into(), video: j.video.clone(), plan: plan.clone(),
+            dur_ms: 10000., fps: 30., dir: root.clone(), gamma: 1.,
+        };
+        let mut editor = cropedit::Editor::new(&plan);
+        editor.set(0, (0.1001, 0.1, 0.7, 0.7));
+        let redraft = editor.redraft(Some((640, 360)));
+        let cropedit::Answer::Edited(nudged) = editor.finish() else { panic!() };
+        assert!(!redraft && nudged.key() != plan.key());
+        e.recrop(j.id, &ask, &nudged, redraft).unwrap();
+        assert_eq!(autocrop::read_drafted(&root).unwrap().0.key(), plan.key());
+        assert_eq!(j.phase(), Phase::Stopped, "and nothing is drafted");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn with_files(name: &str, videos: &[&str]) -> (Engine, PathBuf) {
         let root = std::env::temp_dir().join(format!("goblin_engine_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

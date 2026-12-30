@@ -13,6 +13,7 @@
   "console.vr.ask": "{n} video(s) look like VR. Aim them first? [Y/n] ",
   "console.vr.asis": "drafting them as-is -- a VR source will come out nonsense",
   "console.vr.hint": "a window is open: aim each clip there, then press the green button",
+  "console.vr.later": "{name}: no VR view chosen, so it is left out this time. Run it again to aim it",
   "console.skip": "scripted [{kind}], skipped ({name} exists; --force overwrites)",
   "console.ofvideo": "of video",
   "console.nomidi": "(no MIDI synthesizer available -- the band has the day off)",

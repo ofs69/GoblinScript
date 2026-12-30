@@ -13,6 +13,7 @@
   "console.vr.ask": "有 {n} 个视频看起来是 VR。要先取景吗？[Y/n] ",
   "console.vr.asis": "按原样处理 —— VR 素材的结果会是一团乱",
   "console.vr.hint": "已打开窗口：请在那里逐个取景，然后按绿色按钮",
+  "console.vr.later": "{name}：尚未选定 VR 视角，本次不处理。再次运行即可调整视角",
   "console.skip": "已有脚本 [{kind}]，跳过（{name} 已存在；--force 可覆盖）",
   "console.ofvideo": "的视频",
   "console.nomidi": "（没有可用的 MIDI 合成器 —— 乐队今天放假）",

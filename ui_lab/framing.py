@@ -117,6 +117,10 @@ aim("scrub", "press:scrub:.25 aim.t=3000 aim.drag=true", "drag:scrub:.5 aim.t=60
 aim("turn", "press:viewport aim.drag=true", "drag:viewport:.6:.65 aim.yaw<0 aim.pitch>",
     "drag:viewport:1.12:3.5 aim.pitch=90", "release:viewport:1.12:3.5 aim.drag=false aim.past=1",
     "key:ctrl-z aim.pitch=-29.358 aim.yaw=0", rows=STRESS)
+# A key under the hand waits for it: undo would leave the drag with another shot.
+aim("turn.undo", "key:d aim.yaw=2 aim.past=1", "key:right", "key:c aim.shots=2 aim.past=2", "press:viewport aim.drag=true",
+    "drag:viewport:.6:.65 aim.past=3", "key:ctrl-z aim.past=3 aim.drag=true", "drag:viewport:.7:.7 aim.past=3",
+    "release:viewport:.7:.7 aim.drag=false aim.past=3", "key:ctrl-z aim.past=2 aim.shots=2 aim.yaw=2")
 aim("tap", "click:viewport aim.drag=false aim.yaw=0 aim.past=0")
 aim("warning", "resize:960x640 width=960 height=640", "press:viewport aim.drag=true",
     "drag:viewport:1.12:3.5 aim.pitch=90 aim.warning_fits=true",

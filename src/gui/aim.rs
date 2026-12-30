@@ -435,7 +435,7 @@ impl AimView {
     }
 
     fn change(&mut self, step: bool, f: impl FnOnce(&mut Config)) {
-        // Sliders and drags keep their original shot even if a key moves the playhead.
+        // Sliders and drags keep the shot they began on.
         let t = if step { self.t } else { self.past.last().map_or(self.t, |p| p.0) };
         let t = self.clip().cfg.sample_time(t, self.fps);
         self.modify(step, |cfg| cfg.edit(t, |c| {
@@ -661,6 +661,9 @@ impl Screen for AimView {
     }
     fn run(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        // a hand on the view or a slider finishes first: its undo entry says
+        // which shot it is changing
+        if self.grab.is_some_and(|g| g != Grab::Bar) { return; }
         match id {
             "burst" => {
                 if self.round.take().is_some() {

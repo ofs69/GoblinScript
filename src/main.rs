@@ -1533,15 +1533,18 @@ fn resolve_links(cli: &mut Cli) -> Result<()> {
 /// An aim already on disk is reused silently: re-running a video must not
 /// re-ask, and the sidecar is keyed on the source bytes so it survives
 /// everything except the file changing.
+///
+/// The second part of the answer names the videos whose view was put off: they
+/// are left out of the run, and everything else goes ahead.
 fn vr_prep(
     cli: &Cli,
     videos: &[PathBuf],
     cache_root: &Path,
     fps: f64,
-) -> Result<VrMap> {
+) -> Result<(VrMap, Vec<PathBuf>)> {
     let mut map = VrMap::new();
     if cli.no_vr {
-        return Ok(map);
+        return Ok((map, Vec::new()));
     }
     let th = theme();
     let mut clips: Vec<vr::Clip> = Vec::new();
@@ -1569,7 +1572,7 @@ fn vr_prep(
     }
 
     if clips.is_empty() {
-        return Ok(map);
+        return Ok((map, Vec::new()));
     }
     // Everything already answered for: reuse in silence. `--vr` reopens the
     // aim anyway -- that is what asking for it means.
@@ -1578,7 +1581,7 @@ fn vr_prep(
         for c in clips {
             map.insert(c.src.clone(), c.cfg);
         }
-        return Ok(map);
+        return Ok((map, Vec::new()));
     }
 
     let ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -1590,7 +1593,7 @@ fn vr_prep(
         );
         // the ones aimed before keep their aim; the rest are drafted flat
         map.extend(clips.into_iter().filter(|c| c.cfg.answered()).map(|c| (c.src.clone(), c.cfg)));
-        return Ok(map);
+        return Ok((map, Vec::new()));
     }
     if !cli.vr && !ask {
         // Nobody to ask and nothing forced: say so loudly rather than spend an
@@ -1600,7 +1603,7 @@ fn vr_prep(
             style(SKIP).fg(con(th.warn)).bold(),
             style(t!("console.vr.noterminal", n = fresh)).fg(con(th.muted))
         );
-        return Ok(map);
+        return Ok((map, Vec::new()));
     }
     if !cli.vr {
         print!(
@@ -1617,7 +1620,7 @@ fn vr_prep(
                 "  {}",
                 style(t!("console.vr.asis")).fg(con(th.muted))
             );
-            return Ok(map);
+            return Ok((map, Vec::new()));
         }
     }
 
@@ -1628,11 +1631,27 @@ fn vr_prep(
         style("[ VR ]").fg(con(th.accent)).bold(),
         style(t!("console.vr.hint")).fg(con(th.muted))
     );
-    for c in gui::aim(clips, fps)? {
-        anyhow::ensure!(c.cfg.answered(), "waiting for the VR view");
-        map.insert(c.src.clone(), c.cfg);
+    let (aimed, waiting) = sort_answers(gui::aim(clips, fps)?);
+    map.extend(aimed);
+    for v in &waiting {
+        eprintln!(
+            "  {} {}",
+            style(SKIP).fg(con(th.warn)).bold(),
+            style(t!("console.vr.later", name = nice(v))).fg(con(th.muted))
+        );
     }
-    Ok(map)
+    Ok((map, waiting))
+}
+
+/// What came back from the aiming window: the views that were accepted, and
+/// the videos whose view was put off. One of those must not hold up the rest,
+/// and must not be drafted through a view nobody agreed to either.
+fn sort_answers(clips: Vec<vr::Clip>) -> (VrMap, Vec<PathBuf>) {
+    let (aimed, waiting): (Vec<_>, Vec<_>) = clips.into_iter().partition(|c| c.cfg.answered());
+    (
+        aimed.into_iter().map(|c| (c.src, c.cfg)).collect(),
+        waiting.into_iter().map(|c| c.src).collect(),
+    )
 }
 
 /// A video that wants aiming, or would if nobody had answered
@@ -1822,7 +1841,7 @@ fn draft(
         let norm = cache.norm_video(&norm_spec);
         // A head start claimed here was begun while the PREVIOUS video was on
         // the GPU, so it is usually already done and this stage costs nothing.
-        if let Some(job) = prefetch.claim(video) {
+        if let Some(job) = prefetch.claim(video, &norm) {
             let t = Instant::now();
             let pb = live.stage(
                 "console.stage.normalize",
@@ -2829,8 +2848,8 @@ fn real_main() -> Result<()> {
         // the source frames, and there are none until the file is here
         resolve_links(&mut cli)?;
         let cache_root = cli.cache.clone().unwrap_or_else(|| PathBuf::from("cache"));
-        let vrs = vr_prep(&cli, &cli.videos.clone(), &cache_root, 30.)?;
-        for v in &cli.videos {
+        let (vrs, waiting) = vr_prep(&cli, &cli.videos, &cache_root, 30.)?;
+        for v in cli.videos.iter().filter(|v| !waiting.contains(v)) {
             match vrs.get(v) {
                 Some(c) if c.skip => println!("{}: not VR (skipped)", nice(v)),
                 Some(c) => println!(
@@ -2907,7 +2926,8 @@ fn real_main() -> Result<()> {
     // every VR question is asked and answered -- see `vr_prep`. A flat batch
     // does nothing there but one ffprobe per video.
     resolve_links(&mut cli)?;
-    let vrs = vr_prep(&cli, &cli.videos, &cache_root, b.manifest.grid_fps)?;
+    let (vrs, waiting) = vr_prep(&cli, &cli.videos, &cache_root, b.manifest.grid_fps)?;
+    cli.videos.retain(|v| !waiting.contains(v));
 
     cancel::listen_for_interrupts()?;
 
@@ -3117,6 +3137,27 @@ mod cli_tests {
                 );
             }
         }
+    }
+
+    /// A view that was put off leaves its own video out and nothing else.
+    #[test]
+    fn a_view_put_off_holds_up_no_other_video() {
+        let clip = |n: &str, touched, pending| vr::Clip {
+            name: n.into(),
+            src: n.into(),
+            sidecar: PathBuf::new(),
+            cfg: vr::Config { touched, pending, ..Default::default() },
+            dur_ms: 1000.0,
+            src_w: 0,
+            src_h: 0,
+        };
+        let (aimed, waiting) = sort_answers(vec![
+            clip("done.mp4", true, false),
+            clip("new.mp4", false, false),
+            clip("changed.mp4", true, true),
+        ]);
+        assert_eq!(aimed.keys().collect::<Vec<_>>(), [Path::new("done.mp4")]);
+        assert_eq!(waiting, [PathBuf::from("new.mp4"), PathBuf::from("changed.mp4")]);
     }
 
     /// The script lands under the video's OWN name, character for character --
