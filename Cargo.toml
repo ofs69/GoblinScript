@@ -1,6 +1,6 @@
 [package]
 name = "goblinscript"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.100"
 description = "Video in, funscript out. Made by real goblins: frozen V-JEPA 2.1 perception + the trained head, in a native desktop app and CLI."
